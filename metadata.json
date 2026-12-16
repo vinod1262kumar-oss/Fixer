@@ -1,0 +1,6 @@
+{
+  "name": "StudioFix AI",
+  "description": "Mobile-first debugging assistant and Google AI Studio repair prompt generator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

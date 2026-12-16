@@ -1,0 +1,1439 @@
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import { GoogleGenAI } from '@google/genai';
+import { performWebsiteScan } from './scanner.js';
+import {
+  RepairStage,
+  AgentStatus,
+  RepairSession,
+  RepairAttempt,
+  RepairAuditEntry,
+  ResponseAnalysis,
+  VerificationEvidence,
+  AfterFixTask,
+  AgentDashboardState,
+  ScanFinding,
+  TrackedIssue
+} from '../types.js';
+
+const execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '../..');
+const STATE_FILE_PATH = path.resolve(PROJECT_ROOT, 'data/agent-state.json');
+
+const SEVERITY_RANK: Record<string, number> = {
+  critical: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+};
+
+function hasSensitiveOrArchitecturalGate(text: string): { reason: string; isProductionGate: boolean } | null {
+  const lower = text.toLowerCase();
+  if (/(password|cookie|session_token|private_key|oauth_secret|secret_key|credit_card|api_secret)/i.test(lower)) {
+    return {
+      reason: 'Sensitive credential, token, or authentication secret detected; paused for human approval.',
+      isProductionGate: false,
+    };
+  }
+  if (/(drop table|schema migration|production deploy|deploy to production|merge to main|architectural rewrite|delete database)/i.test(lower)) {
+    return {
+      reason: 'Production deployment, schema migration, or architectural change detected; explicit human approval required.',
+      isProductionGate: true,
+    };
+  }
+  return null;
+}
+
+// Single authoritative worker state persisted on disk
+interface WorkerState {
+  status: AgentStatus;
+  currentStage: RepairStage;
+  activeProjectId: string;
+  activeProjectName: string;
+  submissionMode: 'auto_gemini_api' | 'manual_handoff';
+  activeSession: RepairSession | null;
+  issues: TrackedIssue[]; // Authoritative single source of truth across Dashboard, Tasks, History, Audit Log
+  tasks: AfterFixTask[];
+  sessionsHistory: RepairSession[];
+  globalAuditLogs: RepairAuditEntry[];
+  schedule: {
+    enabled: boolean;
+    intervalMinutes: number;
+    nextRunAt?: string;
+    targetUrl?: string;
+    projectId?: string;
+    lastRunAt?: string;
+    lastRunStatus: 'never' | 'running' | 'success' | 'failed';
+    lastRunSummary?: string;
+    lastRunDurationMs?: number;
+    runCount: number;
+    workerHeartbeatAt?: string;
+    recoveredInterruptedJobsCount: number;
+  };
+}
+
+function getDefaultState(): WorkerState {
+  const apiKey = process.env.GEMINI_API_KEY;
+  const hasKey = Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY' && apiKey.trim().length > 0);
+  return {
+    status: 'idle',
+    currentStage: 'IDLE',
+    activeProjectId: 'proj-wintershield',
+    activeProjectName: 'WinterShield',
+    submissionMode: hasKey ? 'auto_gemini_api' : 'manual_handoff',
+    activeSession: null,
+    issues: [],
+    tasks: [],
+    sessionsHistory: [],
+    globalAuditLogs: [],
+    schedule: {
+      enabled: false,
+      intervalMinutes: 60,
+      targetUrl: 'https://example.com',
+      projectId: 'proj-wintershield',
+      lastRunStatus: 'never',
+      runCount: 0,
+      recoveredInterruptedJobsCount: 0,
+    },
+  };
+}
+
+let workerState: WorkerState = getDefaultState();
+let stateLoaded = false;
+
+function addAuditEntry(
+  stage: RepairStage,
+  action: string,
+  details: string,
+  actor: 'agent' | 'user' | 'system' = 'agent'
+): void {
+  const entry: RepairAuditEntry = {
+    id: `audit-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+    timestamp: new Date().toISOString(),
+    stage,
+    action,
+    details,
+    actor,
+    sessionId: workerState.activeSession?.id,
+  };
+
+  workerState.globalAuditLogs.unshift(entry);
+  if (workerState.globalAuditLogs.length > 100) {
+    workerState.globalAuditLogs = workerState.globalAuditLogs.slice(0, 100);
+  }
+
+  if (workerState.activeSession) {
+    workerState.activeSession.auditLog.unshift(entry);
+    workerState.activeSession.updatedAt = new Date().toISOString();
+  }
+  saveState();
+}
+
+function syncSessionCountersFromIssues(session: RepairSession): void {
+  const sessionIssues = workerState.issues.filter(
+    i => i.projectId === session.projectId && i.target === session.target
+  );
+  session.detectedIssuesCount = sessionIssues.length;
+  session.verifiedFixesCount = sessionIssues.filter(i => i.status === 'fixed').length;
+  session.remainingIssuesCount = sessionIssues.filter(i => i.status !== 'fixed').length;
+}
+
+function loadState(forceFromDisk = false): void {
+  if (stateLoaded && !forceFromDisk) return;
+
+  const defaults = getDefaultState();
+  try {
+    if (fs.existsSync(STATE_FILE_PATH)) {
+      const raw = fs.readFileSync(STATE_FILE_PATH, 'utf-8');
+      const parsed = JSON.parse(raw);
+
+      workerState = {
+        ...defaults,
+        ...parsed,
+        issues: Array.isArray(parsed.issues) ? parsed.issues : [],
+        tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
+        sessionsHistory: Array.isArray(parsed.sessionsHistory) ? parsed.sessionsHistory : [],
+        globalAuditLogs: Array.isArray(parsed.globalAuditLogs) ? parsed.globalAuditLogs : [],
+        schedule: { ...defaults.schedule, ...(parsed.schedule || {}) },
+      };
+      delete (workerState as unknown as Record<string, unknown>).metrics;
+
+      // Recover interrupted jobs if the server restarted mid-execution
+      let recovered = false;
+      if (workerState.status === 'running') {
+        workerState.status = 'paused';
+        workerState.currentStage = 'PAUSED';
+        if (workerState.activeSession) {
+          workerState.activeSession.status = 'paused';
+          workerState.activeSession.stage = 'PAUSED';
+          workerState.activeSession.pauseReason = 'Recovered interrupted autonomous repair job after worker restart. Click Resume to continue.';
+        }
+        workerState.schedule.recoveredInterruptedJobsCount = (workerState.schedule.recoveredInterruptedJobsCount || 0) + 1;
+        recovered = true;
+      }
+      if (workerState.schedule.lastRunStatus === 'running') {
+        workerState.schedule.lastRunStatus = 'failed';
+        workerState.schedule.lastRunSummary = 'Scheduled job interrupted by worker restart and recovered.';
+        workerState.schedule.recoveredInterruptedJobsCount = (workerState.schedule.recoveredInterruptedJobsCount || 0) + 1;
+        recovered = true;
+      }
+
+      stateLoaded = true;
+      if (recovered) {
+        addAuditEntry('PAUSED', 'Recovered interrupted job', 'Worker reboot detected mid-run; state recovered safely from disk and paused for review.', 'system');
+      }
+    } else {
+      stateLoaded = true;
+      saveState();
+    }
+  } catch (err) {
+    console.warn('Failed to load agent-state.json, initializing clean defaults:', err);
+    workerState = defaults;
+    stateLoaded = true;
+    saveState();
+  }
+}
+
+function saveState(): void {
+  try {
+    const dir = path.dirname(STATE_FILE_PATH);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(STATE_FILE_PATH, JSON.stringify(workerState, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Failed to save agent state to disk:', err);
+  }
+}
+
+// -------------------------------------------------------------
+// Real Google AI Studio / Gemini API Integration Layer
+// -------------------------------------------------------------
+export function getAiStudioIntegrationStatus(): {
+  available: boolean;
+  method: 'server_gemini_api' | 'manual_handoff';
+  buildModeApiSupported: boolean;
+  model: string;
+  lastPing: string;
+  notes: string;
+} {
+  const apiKey = process.env.GEMINI_API_KEY;
+  const isKeyPresent = Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY' && apiKey.trim().length > 0);
+
+  return {
+    available: isKeyPresent,
+    method: isKeyPresent ? 'server_gemini_api' : 'manual_handoff',
+    buildModeApiSupported: false,
+    model: 'gemini-4-hydrogen',
+    lastPing: new Date().toISOString(),
+    notes: isKeyPresent
+      ? 'Authenticated Gemini Interactions API connected server-side for repair generation. Google AI Studio Build workspace has no external write API; manual Build handoff handles workspace application.'
+      : 'No GEMINI_API_KEY configured. Using manual Google AI Studio handoff.',
+  };
+}
+
+async function callGeminiApiForRepair(promptText: string): Promise<string> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    throw new Error('GEMINI_API_KEY not configured. Falling back to manual AI Studio handoff.');
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+      timeout: 18000,
+    },
+  });
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    setTimeout(() => reject(new Error('Gemini API request timed out after 20s.')), 20000);
+  });
+
+  const interaction = await Promise.race([
+    ai.interactions.create({
+      model: 'gemini-4-hydrogen',
+      input: promptText,
+      system_instruction: `You are an autonomous software repair engineer integrated via the Google Gemini API.
+Inspect the repair directive and return surgical code diffs and verification steps.
+Do NOT claim files were already applied to production; provide exact diffs for review.
+Use these exact markdown headings:
+### Files Changed
+### Proposed Fixes
+### Code Diffs
+### Verification Tests`,
+      store: false,
+    }),
+    timeoutPromise,
+  ]);
+
+  const text = interaction.output_text?.trim() || '';
+  if (!text) {
+    throw new Error('Gemini API returned an empty response.');
+  }
+  return text;
+}
+
+// -------------------------------------------------------------
+// Enhanced Response & Code Diff Parser
+// -------------------------------------------------------------
+export function analyzeRepairResponse(responseText: string, originalPrompt: string): ResponseAnalysis {
+  const filesSet = new Set<string>();
+
+  // 1. Parse unified diff headers (--- a/path, +++ b/path)
+  const diffHeaderMatches = responseText.matchAll(/^(?:---|\+\+\+)\s+(?:[ab]\/)?([a-zA-Z0-9_\-./]+\.[a-zA-Z0-9]+)/gm);
+  for (const m of diffHeaderMatches) {
+    if (m[1] && !m[1].includes('node_modules')) filesSet.add(m[1].trim());
+  }
+
+  // 2. Parse fenced code block file comments (e.g., ```ts:src/App.tsx or // File: src/App.tsx)
+  const codeHeaderMatches = responseText.matchAll(/(?:file|path|update|modify|in)\s*[:`'"]\s*([a-zA-Z0-9_\-./]+\.(?:tsx|ts|jsx|js|html|css|json|rules|md|py|yml|yaml))/gi);
+  for (const m of codeHeaderMatches) {
+    if (m[1] && !m[1].includes('node_modules')) filesSet.add(m[1].trim());
+  }
+
+  // 3. Parse bulleted file lists (- `src/server/scanner.ts` or - src/index.html)
+  const bulletFileMatches = responseText.matchAll(/^[*-]\s+`?([a-zA-Z0-9_\-./]+\.(?:tsx|ts|jsx|js|html|css|json|rules|md|py))`?/gm);
+  for (const m of bulletFileMatches) {
+    if (m[1] && !m[1].includes('node_modules')) filesSet.add(m[1].trim());
+  }
+
+  // 4. Count code / diff blocks
+  const codeBlockMatches = responseText.match(/```[\s\S]*?```/g) || [];
+  const diffHunkMatches = responseText.match(/^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@/gm) || [];
+  const diffBlocksCount = codeBlockMatches.length + diffHunkMatches.length;
+
+  // 5. Extract Proposed Fixes section
+  const fixes: string[] = [];
+  const fixSectionMatch = responseText.match(/(?:###?\s*(?:Reported Fixes|Proposed Fixes|Fixes Applied|Changes Made)|Fix:)([\s\S]*?)(?:###|$)/i);
+  if (fixSectionMatch && fixSectionMatch[1]) {
+    const lines = fixSectionMatch[1]
+      .split('\n')
+      .filter(l => l.trim().startsWith('-') || l.trim().startsWith('*') || /^\d+\./.test(l.trim()));
+    lines.forEach(l => {
+      const cleaned = l.replace(/^[*\-\d.]+\s*/, '').trim();
+      if (cleaned) fixes.push(cleaned);
+    });
+  }
+  if (fixes.length === 0 && diffBlocksCount > 0) {
+    fixes.push(`Provided ${diffBlocksCount} code/diff block(s) addressing the directive.`);
+  } else if (fixes.length === 0) {
+    fixes.push('Textual repair guidance provided without structured fix bullets.');
+  }
+
+  // 6. Extract Proposed Verification Tests
+  const proposedTests: string[] = [];
+  const testSectionMatch = responseText.match(/(?:###?\s*(?:Verification Tests|Tests|Test Plan|Testing))([\s\S]*?)(?:###|$)/i);
+  if (testSectionMatch && testSectionMatch[1]) {
+    const lines = testSectionMatch[1]
+      .split('\n')
+      .filter(l => l.trim().startsWith('-') || l.trim().startsWith('*') || /^\d+\./.test(l.trim()) || l.includes('curl ') || l.includes('npm '));
+    lines.forEach(l => {
+      const cleaned = l.replace(/^[*\-\d.]+\s*/, '').trim();
+      if (cleaned) proposedTests.push(cleaned);
+    });
+  }
+
+  // 7. Detect Unresolved Issues / Incomplete Markers
+  const unresolved: string[] = [];
+  if (/\b(todo|fixme|tbd|cannot complete|unable to verify|still failing|unresolved|manual configuration required)\b/i.test(responseText)) {
+    unresolved.push('AI response contains TODO/FIXME or explicitly flagged unresolved steps.');
+  }
+  if (filesSet.size === 0 && diffBlocksCount === 0) {
+    unresolved.push('Response did not include concrete file paths or code diffs.');
+  }
+
+  // 8. Missing tests detection
+  const missingTests: string[] = [];
+  if (proposedTests.length === 0 && !/\b(test|assert|expect|verify|curl|tsc|vitest|jest)\b/i.test(responseText)) {
+    missingTests.push('No verification tests or assertions were specified in the response.');
+  }
+
+  // 9. Compare against original directive keywords
+  const issueLine = originalPrompt.match(/- Issue:\s*(.+)/)?.[1]?.trim() || '';
+  const coversIssueKeywords = issueLine
+    ? issueLine.toLowerCase().split(/\s+/).filter(w => w.length > 4).some(w => responseText.toLowerCase().includes(w))
+    : true;
+
+  if (!coversIssueKeywords) {
+    unresolved.push(`Response does not clearly reference the target issue ("${issueLine}").`);
+  }
+
+  const needsFollowup = unresolved.length > 0;
+
+  return {
+    filesChanged: Array.from(filesSet).slice(0, 12),
+    reportedFixes: fixes.slice(0, 8),
+    proposedTests: proposedTests.slice(0, 8),
+    unresolvedErrors: unresolved,
+    missingTests,
+    diffBlocksCount,
+    comparisonNotes: `Parsed ${filesSet.size} file(s), ${diffBlocksCount} code/diff block(s), ${fixes.length} proposed fix(es), and ${proposedTests.length} test(s).`,
+    needsFollowupCycle: needsFollowup,
+    codeDiffSummary: responseText.slice(0, 360) + (responseText.length > 360 ? '...' : ''),
+  };
+}
+
+// -------------------------------------------------------------
+// Real Automated Verification with Before/After & Regression Checks
+// -------------------------------------------------------------
+export async function verifyRepair(
+  session: RepairSession,
+  trackedIssue?: TrackedIssue,
+  reinspectUrl?: string
+): Promise<VerificationEvidence> {
+  const testsRun: string[] = [];
+  let passed = false;
+  let evidence = '';
+  const beforeEvidence = trackedIssue?.beforeEvidence || 'No prior baseline evidence captured.';
+  let afterEvidence = '';
+  const regressions: string[] = [];
+
+  if (session.targetType === 'website_url' || reinspectUrl) {
+    const target = reinspectUrl || session.target;
+    testsRun.push(`Live HTTP Re-inspection on ${target}`);
+    testsRun.push('Regression & Status Comparison Check');
+
+    try {
+      const scanResult = await performWebsiteScan(target);
+      const remainingFindings = scanResult.findings;
+
+      afterEvidence = `HTTP ${scanResult.summary.statusCode} (${scanResult.summary.responseTimeMs}ms), ${remainingFindings.length} open finding(s), Security Headers ${scanResult.summary.securityHeadersScore.passed}/${scanResult.summary.securityHeadersScore.total}.`;
+
+      if (scanResult.summary.statusCode >= 500) {
+        regressions.push(`HTTP server error ${scanResult.summary.statusCode} detected during verification`);
+      }
+
+      // Check for new findings not present in baseline session issues
+      const knownTitles = new Set(
+        workerState.issues
+          .filter(i => i.projectId === session.projectId && i.target === target)
+          .map(i => i.title.toLowerCase())
+      );
+
+      for (const f of remainingFindings) {
+        if (!knownTitles.has(f.title.toLowerCase())) {
+          regressions.push(`New regression finding detected: ${f.title} (${f.severity})`);
+        }
+      }
+
+      if (session.currentIssueTitle) {
+        const matchingIssue = remainingFindings.find(
+          f => f.title.toLowerCase() === session.currentIssueTitle?.toLowerCase()
+        );
+        if (!matchingIssue && regressions.length === 0) {
+          passed = true;
+          evidence = `Verified RESOLVED on re-inspection: "${session.currentIssueTitle}" is no longer detected and 0 regressions were found.`;
+        } else if (matchingIssue) {
+          passed = false;
+          afterEvidence += ` Original finding still present: ${matchingIssue.evidence}`;
+          evidence = `Issue "${session.currentIssueTitle}" is still detected on ${target}. (${matchingIssue.evidence})`;
+        } else {
+          passed = false;
+          evidence = `Original issue cleared, but ${regressions.length} regression(s) detected: ${regressions.join('; ')}`;
+        }
+      } else {
+        passed = remainingFindings.length === 0 && regressions.length === 0;
+        evidence = `Re-scanned ${target}: ${remainingFindings.length} remaining finding(s).`;
+      }
+    } catch (err: unknown) {
+      passed = false;
+      afterEvidence = `Re-inspection failed: ${err instanceof Error ? err.message : 'Network error'}`;
+      evidence = afterEvidence;
+      regressions.push('Target endpoint unreachable during verification');
+    }
+  } else {
+    // Error report verification: audit response completeness + run actual TypeScript check
+    const latestAttempt = session.attempts[session.attempts.length - 1];
+    const analysis = latestAttempt?.analysis;
+    testsRun.push('AI Response & Diff Completeness Check');
+
+    if (!analysis) {
+      passed = false;
+      afterEvidence = 'No analyzed response available.';
+      evidence = afterEvidence;
+    } else if (analysis.unresolvedErrors.length > 0) {
+      passed = false;
+      afterEvidence = `Unresolved errors: ${analysis.unresolvedErrors.join('; ')}`;
+      evidence = afterEvidence;
+    } else {
+      testsRun.push('tsc --noEmit (Workspace TypeScript Regression Check)');
+      try {
+        await execFileAsync('npx', ['tsc', '--noEmit'], { cwd: PROJECT_ROOT, timeout: 15000 });
+        afterEvidence = `tsc --noEmit exited 0. Files analyzed: ${analysis.filesChanged.join(', ') || 'none'}. Tests specified: ${analysis.proposedTests.length}.`;
+
+        if (analysis.missingTests.length > 0 || latestAttempt.approvalStatus !== 'approved') {
+          passed = false;
+          evidence =
+            latestAttempt.approvalStatus !== 'approved'
+              ? 'Static check passed, awaiting human production approval & target execution verification before marking FIXED.'
+              : `Static check passed, but response is missing explicit verification tests (${analysis.missingTests[0]}). Marked NEEDS_REVIEW.`;
+        } else {
+          passed = true;
+          evidence = `Passed TypeScript static check, 0 unresolved errors, ${analysis.proposedTests.length} test(s) defined, and human approval granted.`;
+        }
+      } catch (tscErr: unknown) {
+        passed = false;
+        regressions.push('TypeScript compilation check failed');
+        afterEvidence = `tsc --noEmit failed: ${tscErr instanceof Error ? tscErr.message : 'Compile error'}`;
+        evidence = afterEvidence;
+      }
+    }
+  }
+
+  const outcome = passed
+    ? 'FIXED'
+    : regressions.length > 0 || (session.targetType === 'error_report' && !passed)
+    ? 'NEEDS_REVIEW'
+    : 'UNRESOLVED';
+
+  return {
+    verifiedAt: new Date().toISOString(),
+    testsRun,
+    passed,
+    evidence,
+    beforeEvidence,
+    afterEvidence,
+    reinspectedUrl: reinspectUrl || (session.targetType === 'website_url' ? session.target : undefined),
+    regressionsFound: regressions,
+    outcome,
+  };
+}
+
+// -------------------------------------------------------------
+// Autonomous Engine Controller
+// -------------------------------------------------------------
+export const agentWorker = {
+  getState(): WorkerState {
+    loadState();
+    return workerState;
+  },
+
+  getDashboardState(): AgentDashboardState {
+    loadState();
+    const integration = getAiStudioIntegrationStatus();
+    const issues = workerState.issues;
+    const detectedBugsCount = issues.length;
+    const verifiedFixesCount = issues.filter(i => i.status === 'fixed').length;
+    const remainingIssuesCount = issues.filter(i => i.status !== 'fixed').length;
+
+    if (workerState.activeSession) {
+      syncSessionCountersFromIssues(workerState.activeSession);
+    }
+
+    return {
+      status: workerState.status,
+      currentStage: workerState.currentStage,
+      activeProjectId: workerState.activeProjectId,
+      activeProjectName: workerState.activeProjectName,
+      submissionMode: workerState.submissionMode,
+      activeSession: workerState.activeSession || undefined,
+      recentSessions: (workerState.sessionsHistory || []).slice(0, 10),
+      issues,
+      detectedBugsCount,
+      verifiedFixesCount,
+      remainingIssuesCount,
+      aiStudioConnection: integration,
+      schedule: {
+        enabled: workerState.schedule.enabled,
+        intervalMinutes: workerState.schedule.intervalMinutes,
+        nextRunAt: workerState.schedule.nextRunAt,
+        targetUrl: workerState.schedule.targetUrl,
+        lastRunAt: workerState.schedule.lastRunAt,
+        lastRunStatus: workerState.schedule.lastRunStatus,
+        lastRunSummary: workerState.schedule.lastRunSummary,
+        lastRunDurationMs: workerState.schedule.lastRunDurationMs,
+        runCount: workerState.schedule.runCount,
+        workerHeartbeatAt: workerState.schedule.workerHeartbeatAt,
+        recoveredInterruptedJobsCount: workerState.schedule.recoveredInterruptedJobsCount,
+      },
+      recentAuditLogs: workerState.globalAuditLogs.slice(0, 30),
+    };
+  },
+
+  setActiveProject(projectId: string, projectName: string): void {
+    loadState();
+    workerState.activeProjectId = projectId;
+    workerState.activeProjectName = projectName;
+    saveState();
+  },
+
+  setSubmissionMode(mode: 'auto_gemini_api' | 'manual_handoff'): void {
+    loadState();
+    workerState.submissionMode = mode;
+    addAuditEntry(workerState.currentStage, 'Updated submission mode', `Switched submission mode to ${mode}.`, 'user');
+    saveState();
+  },
+
+  setSchedule(config: { enabled: boolean; intervalMinutes: number; targetUrl?: string; projectId?: string }): void {
+    loadState();
+    workerState.schedule = {
+      ...workerState.schedule,
+      ...config,
+      nextRunAt: config.enabled ? new Date(Date.now() + config.intervalMinutes * 60000).toISOString() : undefined,
+    };
+    addAuditEntry(
+      workerState.currentStage,
+      config.enabled ? 'Scheduled background inspection enabled' : 'Scheduled background inspection disabled',
+      config.enabled
+        ? `Target: ${workerState.schedule.targetUrl || 'none'}, every ${config.intervalMinutes} min (next run: ${workerState.schedule.nextRunAt}).`
+        : 'Automatic schedule turned off.',
+      'user'
+    );
+    saveState();
+  },
+
+  async startSession(
+    target: string,
+    targetType: 'website_url' | 'error_report',
+    projectId?: string,
+    projectName?: string
+  ): Promise<RepairSession> {
+    loadState();
+    const pid = projectId || workerState.activeProjectId;
+    const pname = projectName || workerState.activeProjectName;
+
+    const session: RepairSession = {
+      id: `rep-sess-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      projectId: pid,
+      projectName: pname,
+      targetType,
+      target,
+      stage: 'INSPECT',
+      status: 'running',
+      attempts: [],
+      maxAttempts: 3,
+      detectedIssuesCount: 0,
+      verifiedFixesCount: 0,
+      remainingIssuesCount: 0,
+      auditLog: [],
+      autoProcessApproved: workerState.submissionMode === 'auto_gemini_api',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    workerState.activeSession = session;
+    workerState.status = 'running';
+    workerState.currentStage = 'INSPECT';
+    addAuditEntry('INSPECT', 'Started autonomous repair session', `Initialized session for ${targetType} "${target}" (${pname}).`, 'user');
+
+    await this.stepForward();
+    return workerState.activeSession!;
+  },
+
+  pause(reason: string = 'User paused execution'): void {
+    loadState();
+    if (workerState.status === 'running' || workerState.status === 'awaiting_approval') {
+      workerState.status = 'paused';
+      workerState.currentStage = 'PAUSED';
+      if (workerState.activeSession) {
+        workerState.activeSession.status = 'paused';
+        workerState.activeSession.stage = 'PAUSED';
+        workerState.activeSession.pauseReason = reason;
+      }
+      addAuditEntry('PAUSED', 'Paused by user', reason, 'user');
+      saveState();
+    }
+  },
+
+  async resume(): Promise<RepairSession | null> {
+    loadState();
+    if (workerState.status === 'paused' || workerState.status === 'awaiting_approval') {
+      workerState.status = 'running';
+      if (workerState.activeSession) {
+        const session = workerState.activeSession;
+        session.status = 'running';
+        session.pauseReason = undefined;
+        session.requiresHumanInput = false;
+
+        // Determine the right stage to resume from
+        if (session.stage === 'PAUSED') {
+          if (session.attempts.length === 0) {
+            session.stage = 'GENERATE_PROMPT';
+          } else {
+            const last = session.attempts[session.attempts.length - 1];
+            session.stage = last.responseText ? 'VERIFY' : 'GENERATE_PROMPT';
+          }
+        }
+        workerState.currentStage = session.stage;
+        addAuditEntry(session.stage, 'Resumed execution', `Autonomous workflow resumed at stage ${session.stage}.`, 'user');
+        saveState();
+
+        if (session.stage === 'VERIFY') {
+          return this.runVerification();
+        }
+        return this.stepForward();
+      }
+    }
+    return workerState.activeSession;
+  },
+
+  async approveCurrentGate(): Promise<RepairSession | null> {
+    loadState();
+    const session = workerState.activeSession;
+    if (!session) return null;
+
+    const currentAttempt = session.attempts[session.attempts.length - 1];
+    if (currentAttempt) {
+      currentAttempt.approvalStatus = 'approved';
+    }
+    session.requiresProductionApproval = false;
+    session.requiresHumanInput = false;
+    session.pauseReason = undefined;
+    session.status = 'running';
+    workerState.status = 'running';
+
+    addAuditEntry('VERIFY', 'Human approval granted', 'User approved change/deployment gate; running verification.', 'user');
+
+    if (session.stage === 'PAUSED' && session.attempts.length === 0) {
+      session.stage = 'GENERATE_PROMPT';
+      workerState.currentStage = 'GENERATE_PROMPT';
+      saveState();
+      return this.stepForward();
+    }
+
+    session.stage = 'VERIFY';
+    workerState.currentStage = 'VERIFY';
+    saveState();
+    return this.runVerification();
+  },
+
+  rejectCurrentGate(reason: string = 'User rejected proposed change'): void {
+    loadState();
+    const session = workerState.activeSession;
+    if (!session) return;
+
+    const currentAttempt = session.attempts[session.attempts.length - 1];
+    if (currentAttempt) {
+      currentAttempt.approvalStatus = 'rejected';
+    }
+    if (session.currentIssueId) {
+      const issue = workerState.issues.find(i => i.id === session.currentIssueId);
+      if (issue) {
+        issue.status = 'unresolved';
+        issue.updatedAt = new Date().toISOString();
+      }
+    }
+
+    session.status = 'paused';
+    session.stage = 'PAUSED';
+    session.pauseReason = reason;
+    workerState.status = 'paused';
+    workerState.currentStage = 'PAUSED';
+    addAuditEntry('PAUSED', 'Change rejected by user', reason, 'user');
+    saveState();
+  },
+
+  stop(): void {
+    loadState();
+    workerState.status = 'stopped';
+    workerState.currentStage = 'IDLE';
+    if (workerState.activeSession) {
+      workerState.activeSession.status = 'stopped';
+      syncSessionCountersFromIssues(workerState.activeSession);
+      workerState.sessionsHistory.unshift(workerState.activeSession);
+      if (workerState.sessionsHistory.length > 20) {
+        workerState.sessionsHistory = workerState.sessionsHistory.slice(0, 20);
+      }
+    }
+    addAuditEntry('IDLE', 'Stopped session', 'Autonomous workflow stopped by user.', 'user');
+    saveState();
+  },
+
+  // Advance workflow stage deterministically
+  async stepForward(): Promise<RepairSession | null> {
+    loadState();
+    const session = workerState.activeSession;
+    if (!session || workerState.status === 'stopped') return null;
+
+    const stage = session.stage;
+
+    switch (stage) {
+      case 'INSPECT': {
+        addAuditEntry('INSPECT', 'Running inspection', `Inspecting ${session.target}...`, 'agent');
+        const now = new Date().toISOString();
+
+        if (session.targetType === 'website_url') {
+          try {
+            const scan = await performWebsiteScan(session.target);
+            const sorted = [...scan.findings].sort(
+              (a, b) => (SEVERITY_RANK[b.severity] || 0) - (SEVERITY_RANK[a.severity] || 0)
+            );
+            session.detectedIssues = sorted;
+
+            // Reconcile into single authoritative issue registry (prevent duplicate accumulation!)
+            const seenKeys = new Set<string>();
+            for (const finding of sorted) {
+              const dedupKey = `${session.projectId}::${session.target}::${finding.title.toLowerCase()}`;
+              seenKeys.add(dedupKey);
+              const existing = workerState.issues.find(i => i.dedupKey === dedupKey);
+              if (existing) {
+                existing.sessionId = session.id;
+                existing.beforeEvidence = finding.evidence;
+                existing.affectedUrl = finding.affectedUrl;
+                existing.likelyCause = finding.likelyCause;
+                existing.suggestedFix = finding.suggestedFix;
+                existing.updatedAt = now;
+                if (existing.status === 'fixed') {
+                  // Regression detected!
+                  existing.status = 'unresolved';
+                }
+              } else {
+                workerState.issues.unshift({
+                  id: `iss-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+                  dedupKey,
+                  projectId: session.projectId,
+                  sessionId: session.id,
+                  targetType: 'website_url',
+                  target: session.target,
+                  title: finding.title,
+                  category: finding.category,
+                  severity: finding.severity,
+                  status: 'open',
+                  affectedUrl: finding.affectedUrl,
+                  likelyCause: finding.likelyCause,
+                  suggestedFix: finding.suggestedFix,
+                  beforeEvidence: finding.evidence,
+                  attemptsCount: 0,
+                  createdAt: now,
+                  updatedAt: now,
+                });
+              }
+            }
+
+            syncSessionCountersFromIssues(session);
+            session.stage = 'DETECT';
+            workerState.currentStage = 'DETECT';
+            addAuditEntry(
+              'DETECT',
+              'Detected issues',
+              `Live scan returned ${sorted.length} finding(s) (${session.remainingIssuesCount} open in authoritative tracker for ${session.target}).`,
+              'agent'
+            );
+            saveState();
+
+            if (session.remainingIssuesCount === 0) {
+              session.stage = 'COMPLETED';
+              session.status = 'idle';
+              workerState.status = 'idle';
+              workerState.currentStage = 'COMPLETED';
+              addAuditEntry(
+                'COMPLETED',
+                'No open issues detected',
+                `Scanned ${session.target} (HTTP ${scan.summary.statusCode}, ${scan.summary.responseTimeMs}ms) with 0 open findings. Note: Limited HTTP checks do not guarantee the entire website is bug-free.`,
+                'agent'
+              );
+              workerState.sessionsHistory.unshift(session);
+              saveState();
+              return session;
+            }
+          } catch (err: unknown) {
+            session.status = 'error';
+            session.stage = 'FAILED';
+            workerState.status = 'error';
+            workerState.currentStage = 'FAILED';
+            addAuditEntry('FAILED', 'Inspection error', err instanceof Error ? err.message : 'Failed to inspect', 'system');
+            saveState();
+            return session;
+          }
+        } else {
+          // Error report target: upsert into authoritative issue registry
+          const dedupKey = `${session.projectId}::error_report::${session.target.toLowerCase()}`;
+          let issue = workerState.issues.find(i => i.dedupKey === dedupKey);
+          if (!issue) {
+            issue = {
+              id: `iss-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+              dedupKey,
+              projectId: session.projectId,
+              sessionId: session.id,
+              targetType: 'error_report',
+              target: session.target,
+              title: session.target,
+              category: 'application',
+              severity: 'high',
+              status: 'open',
+              beforeEvidence: `Reported error intake: ${session.target}`,
+              attemptsCount: 0,
+              createdAt: now,
+              updatedAt: now,
+            };
+            workerState.issues.unshift(issue);
+          } else {
+            issue.sessionId = session.id;
+            issue.updatedAt = now;
+            if (issue.status === 'fixed') issue.status = 'unresolved';
+          }
+
+          syncSessionCountersFromIssues(session);
+          session.stage = 'DETECT';
+          workerState.currentStage = 'DETECT';
+          addAuditEntry('DETECT', 'Registered issue', `Tracking error report "${session.target}" (${session.remainingIssuesCount} open).`, 'agent');
+          saveState();
+        }
+
+        return this.stepForward();
+      }
+
+      case 'DETECT': {
+        session.stage = 'PRIORITIZE';
+        workerState.currentStage = 'PRIORITIZE';
+        addAuditEntry('PRIORITIZE', 'Prioritizing issues', 'Ordering unresolved issues by severity (Critical -> High -> Medium -> Low).', 'agent');
+        saveState();
+        return this.stepForward();
+      }
+
+      case 'PRIORITIZE': {
+        const openIssues = workerState.issues
+          .filter(i => i.projectId === session.projectId && i.target === session.target && i.status !== 'fixed')
+          .sort((a, b) => (SEVERITY_RANK[b.severity] || 0) - (SEVERITY_RANK[a.severity] || 0));
+
+        const topIssue = openIssues[0];
+        if (!topIssue) {
+          session.stage = 'COMPLETED';
+          session.status = 'idle';
+          workerState.status = 'idle';
+          workerState.currentStage = 'COMPLETED';
+          syncSessionCountersFromIssues(session);
+          addAuditEntry('COMPLETED', 'All targeted issues resolved', 'No open issues remain for this target.', 'system');
+          workerState.sessionsHistory.unshift(session);
+          saveState();
+          return session;
+        }
+
+        topIssue.status = 'investigating';
+        topIssue.updatedAt = new Date().toISOString();
+        session.currentIssueId = topIssue.id;
+        session.currentIssueTitle = topIssue.title;
+
+        // Safety gate check
+        const gate = hasSensitiveOrArchitecturalGate(`${session.target} ${topIssue.title} ${topIssue.beforeEvidence || ''}`);
+        if (gate) {
+          topIssue.status = 'awaiting_approval';
+          session.stage = 'PAUSED';
+          session.status = 'awaiting_approval';
+          session.requiresHumanInput = true;
+          session.requiresProductionApproval = gate.isProductionGate;
+          session.pauseReason = gate.reason;
+          workerState.status = 'awaiting_approval';
+          workerState.currentStage = 'PAUSED';
+          addAuditEntry('PAUSED', 'Safety gate triggered', gate.reason, 'system');
+          saveState();
+          return session;
+        }
+
+        session.stage = 'GENERATE_PROMPT';
+        workerState.currentStage = 'GENERATE_PROMPT';
+        addAuditEntry(
+          'GENERATE_PROMPT',
+          'Selected highest-priority issue',
+          `Targeting [${topIssue.severity.toUpperCase()}] ${topIssue.title} (ID: ${topIssue.id}).`,
+          'agent'
+        );
+        saveState();
+        return this.stepForward();
+      }
+
+      case 'GENERATE_PROMPT': {
+        const activeIssue = workerState.issues.find(i => i.id === session.currentIssueId);
+        const issueAttempts = session.attempts.filter(a => a.issueId === session.currentIssueId);
+        const attemptNum = issueAttempts.length + 1;
+
+        if (attemptNum > session.maxAttempts) {
+          if (activeIssue) {
+            activeIssue.status = 'needs_review';
+            activeIssue.updatedAt = new Date().toISOString();
+          }
+          session.status = 'awaiting_approval';
+          session.stage = 'FAILED';
+          session.requiresHumanInput = true;
+          session.pauseReason = `Stopped after ${session.maxAttempts} attempts on "${session.currentIssueTitle}" without passing verification. Requires human review.`;
+          workerState.status = 'awaiting_approval';
+          workerState.currentStage = 'FAILED';
+          addAuditEntry('FAILED', 'Bounded retry limit reached', session.pauseReason, 'system');
+          saveState();
+          return session;
+        }
+
+        const previousAttempt = issueAttempts[issueAttempts.length - 1];
+        const retryContext = previousAttempt?.verification
+          ? `\n## PREVIOUS ATTEMPT FEEDBACK (Attempt ${previousAttempt.attemptNumber})\n- Outcome: ${previousAttempt.verification.outcome}\n- Before Evidence: ${previousAttempt.verification.beforeEvidence || 'N/A'}\n- After Evidence: ${previousAttempt.verification.afterEvidence || previousAttempt.verification.evidence}\n`
+          : '';
+
+        const promptText = `# GOOGLE AI STUDIO REPAIR DIRECTIVE (Attempt ${attemptNum}/${session.maxAttempts})
+
+## 1. PROJECT CONTEXT
+- Project: ${session.projectName}
+- Target: ${session.target}
+- Issue ID: ${session.currentIssueId}
+- Issue: ${session.currentIssueTitle || 'Unresolved Application Error'}
+${activeIssue ? `- Category / Severity: ${activeIssue.category} / ${activeIssue.severity.toUpperCase()}
+- Affected URL: ${activeIssue.affectedUrl || session.target}
+- Baseline Evidence: ${activeIssue.beforeEvidence || 'See intake logs'}
+- Likely Cause: ${activeIssue.likelyCause || 'Requires code inspection'}` : ''}
+${retryContext}
+## 2. EXACT REPAIR REQUIREMENTS
+${activeIssue?.suggestedFix ? `1. ${activeIssue.suggestedFix}` : '1. Resolve the detected issue without breaking existing functionality.'}
+2. Provide unified code diffs or file paths.
+3. Provide explicit verification tests to assert the fix.
+
+## 3. BOUNDARY & APPROVAL RULES
+- Minimal surgical fix only.
+- Do NOT rewrite unrelated architecture or add unnecessary dependencies.
+- All code writes, merges, and production deployments require explicit human approval.
+`;
+
+        const newAttempt: RepairAttempt = {
+          attemptNumber: attemptNum,
+          issueId: session.currentIssueId,
+          prompt: promptText,
+          submissionMethod: workerState.submissionMode === 'auto_gemini_api' ? 'gemini_api' : 'ai_studio_manual',
+          submittedAt: new Date().toISOString(),
+          approvalStatus: 'pending',
+        };
+
+        session.attempts.push(newAttempt);
+        if (activeIssue) {
+          activeIssue.attemptsCount = attemptNum;
+          activeIssue.updatedAt = new Date().toISOString();
+        }
+        session.stage = 'SUBMIT';
+        workerState.currentStage = 'SUBMIT';
+        addAuditEntry('SUBMIT', 'Generated repair directive', `Directive prepared for attempt ${attemptNum}/${session.maxAttempts}.`, 'agent');
+        saveState();
+
+        const integration = getAiStudioIntegrationStatus();
+        if (integration.available && workerState.submissionMode === 'auto_gemini_api' && session.autoProcessApproved) {
+          return this.submitViaAiStudio(promptText);
+        } else {
+          if (activeIssue) activeIssue.status = 'awaiting_approval';
+          session.status = 'awaiting_approval';
+          session.requiresHumanInput = true;
+          session.pauseReason = integration.available
+            ? 'Manual AI Studio handoff mode active: Copy prompt to Google AI Studio Build and paste response.'
+            : 'GEMINI_API_KEY not configured: Copy prompt to Google AI Studio and paste response.';
+          workerState.status = 'awaiting_approval';
+          saveState();
+          return session;
+        }
+      }
+
+      case 'SUBMIT': {
+        session.stage = 'COLLECT_RESPONSE';
+        workerState.currentStage = 'COLLECT_RESPONSE';
+        saveState();
+        return session;
+      }
+
+      default:
+        return session;
+    }
+  },
+
+  async submitViaAiStudio(promptText: string): Promise<RepairSession> {
+    loadState();
+    const session = workerState.activeSession;
+    if (!session) throw new Error('No active repair session');
+
+    const currentAttempt = session.attempts[session.attempts.length - 1];
+    if (currentAttempt) {
+      currentAttempt.submissionMethod = 'gemini_api';
+    }
+
+    addAuditEntry('SUBMIT', 'Submitting to authenticated Gemini API', 'Calling server-side Google Gemini Interactions API (gemini-4-hydrogen)...', 'agent');
+
+    try {
+      const responseText = await callGeminiApiForRepair(promptText);
+      return this.collectAndAnalyzeResponse(responseText, 'gemini_api');
+    } catch (err: unknown) {
+      const reasonMsg = err instanceof Error ? err.message : 'API failure';
+      addAuditEntry('SUBMIT', 'Gemini API submission failed', `${reasonMsg} — switched to manual AI Studio handoff.`, 'system');
+      session.status = 'awaiting_approval';
+      session.requiresHumanInput = true;
+      session.pauseReason = `Gemini API fallback (${reasonMsg}). Copy the prompt above into Google AI Studio Build and paste the response.`;
+      workerState.status = 'awaiting_approval';
+      saveState();
+      return session;
+    }
+  },
+
+  async collectAndAnalyzeResponse(responseText: string, source: 'gemini_api' | 'ai_studio_manual'): Promise<RepairSession> {
+    loadState();
+    const session = workerState.activeSession;
+    if (!session) throw new Error('No active repair session');
+
+    const currentAttempt = session.attempts[session.attempts.length - 1];
+    const targetIssue = workerState.issues.find(i => i.id === (currentAttempt?.issueId || session.currentIssueId));
+
+    if (currentAttempt) {
+      currentAttempt.responseReceivedAt = new Date().toISOString();
+      currentAttempt.responseText = responseText;
+      currentAttempt.submissionMethod = source;
+
+      session.stage = 'ANALYZE';
+      workerState.currentStage = 'ANALYZE';
+      addAuditEntry('COLLECT_RESPONSE', 'Collected AI response', `Received ${responseText.length} chars via ${source}. Saved against issue ${targetIssue?.id || 'session'}.`, 'agent');
+
+      const analysis = analyzeRepairResponse(responseText, currentAttempt.prompt);
+      currentAttempt.analysis = analysis;
+
+      // Update authoritative issue (NEVER mark fixed just because AI returned a response!)
+      if (targetIssue) {
+        targetIssue.status = analysis.unresolvedErrors.length > 0 ? 'unresolved' : 'awaiting_verification';
+        targetIssue.lastResponseSummary = analysis.comparisonNotes;
+        targetIssue.updatedAt = new Date().toISOString();
+      }
+
+      addAuditEntry(
+        'ANALYZE',
+        'Parsed AI response & diffs',
+        `${analysis.comparisonNotes} Unresolved flags: ${analysis.unresolvedErrors.length}.`,
+        'agent'
+      );
+
+      // Check if response touches production/sensitive areas requiring human approval
+      const gate = hasSensitiveOrArchitecturalGate(responseText);
+      if (gate) {
+        if (targetIssue) targetIssue.status = 'awaiting_approval';
+        session.stage = 'PAUSED';
+        session.status = 'awaiting_approval';
+        session.requiresHumanInput = true;
+        session.requiresProductionApproval = gate.isProductionGate;
+        session.pauseReason = gate.reason;
+        workerState.status = 'awaiting_approval';
+        workerState.currentStage = 'PAUSED';
+        addAuditEntry('PAUSED', 'Approval required for proposed change', gate.reason, 'system');
+        saveState();
+        return session;
+      }
+
+      // If response itself has unresolved errors/missing diffs and attempts remain, retry automatically
+      const issueAttemptsCount = session.attempts.filter(a => a.issueId === session.currentIssueId).length;
+      if (analysis.needsFollowupCycle && issueAttemptsCount < session.maxAttempts) {
+        session.stage = 'GENERATE_PROMPT';
+        workerState.currentStage = 'GENERATE_PROMPT';
+        addAuditEntry('REPEAT', 'Retrying incomplete AI response', `Analysis flagged: ${analysis.unresolvedErrors.join('; ')}. Retrying attempt ${issueAttemptsCount + 1}/${session.maxAttempts}.`, 'agent');
+        saveState();
+        return (await this.stepForward()) || session;
+      }
+    }
+
+    session.stage = 'VERIFY';
+    workerState.currentStage = 'VERIFY';
+    saveState();
+
+    // Proceed automatically to verification
+    return this.runVerification();
+  },
+
+  async runVerification(): Promise<RepairSession> {
+    loadState();
+    const session = workerState.activeSession;
+    if (!session) throw new Error('No active repair session');
+
+    const currentAttempt = session.attempts[session.attempts.length - 1];
+    const targetIssue = workerState.issues.find(i => i.id === (currentAttempt?.issueId || session.currentIssueId));
+
+    addAuditEntry('VERIFY', 'Running verification checks', `Re-inspecting "${session.currentIssueTitle}" and checking for regressions...`, 'agent');
+
+    const evidence = await verifyRepair(session, targetIssue);
+    if (currentAttempt) {
+      currentAttempt.verification = evidence;
+    }
+
+    if (targetIssue) {
+      targetIssue.afterEvidence = evidence.afterEvidence;
+      targetIssue.updatedAt = new Date().toISOString();
+    }
+
+    if (evidence.passed) {
+      if (targetIssue) {
+        targetIssue.status = 'fixed';
+        targetIssue.fixedAt = new Date().toISOString();
+      }
+      syncSessionCountersFromIssues(session);
+
+      session.stage = 'REPEAT';
+      workerState.currentStage = 'REPEAT';
+      addAuditEntry('VERIFY', 'Verification passed — Marked FIXED', `${evidence.evidence} Remaining open for target: ${session.remainingIssuesCount}.`, 'agent');
+
+      // Suggest after-fix follow-up tasks linked to this authoritative issue
+      this.createTask({
+        projectId: session.projectId,
+        sessionId: session.id,
+        issueId: targetIssue?.id,
+        title: `Regression check for: ${session.currentIssueTitle || 'fixed issue'}`,
+        description: `Confirm ${evidence.testsRun.join(', ')} continue passing after deployment.`,
+        priority: 'medium',
+        status: 'pending',
+        dependsOn: [],
+        suggestedBy: 'agent_followup',
+      });
+
+      this.createTask({
+        projectId: session.projectId,
+        sessionId: session.id,
+        issueId: targetIssue?.id,
+        title: `Add automated test for ${currentAttempt?.analysis?.filesChanged[0] || session.currentIssueTitle || 'fix'}`,
+        description: currentAttempt?.analysis?.proposedTests[0] || 'Implement automated regression test coverage.',
+        priority: 'low',
+        status: 'pending',
+        dependsOn: [],
+        suggestedBy: 'agent_followup',
+      });
+
+      // Check remaining unresolved issues for this session/target
+      const remaining = workerState.issues.filter(
+        i => i.projectId === session.projectId && i.target === session.target && i.status !== 'fixed'
+      );
+
+      if (remaining.length > 0 && session.attempts.length < session.maxAttempts * 3) {
+        session.stage = 'PRIORITIZE';
+        workerState.currentStage = 'PRIORITIZE';
+        addAuditEntry('REPEAT', 'Advancing to next priority issue', `${remaining.length} unresolved issue(s) remain for ${session.target}.`, 'agent');
+        saveState();
+        await this.stepForward();
+      } else {
+        session.status = 'idle';
+        session.stage = 'COMPLETED';
+        workerState.status = 'idle';
+        workerState.currentStage = 'COMPLETED';
+        addAuditEntry('COMPLETED', 'Repair cycle completed', 'All verified checks passed and remaining issues = 0 for target. Session archived.', 'system');
+        workerState.sessionsHistory.unshift(session);
+      }
+    } else {
+      if (targetIssue) {
+        targetIssue.status = evidence.outcome === 'NEEDS_REVIEW' ? 'needs_review' : 'unresolved';
+      }
+      syncSessionCountersFromIssues(session);
+      addAuditEntry('VERIFY', `Verification ${evidence.outcome}`, evidence.evidence, 'agent');
+
+      const issueAttemptsCount = session.attempts.filter(a => a.issueId === session.currentIssueId).length;
+      const hasAnalysisErrors = Boolean(currentAttempt?.analysis && currentAttempt.analysis.unresolvedErrors.length > 0);
+
+      if (issueAttemptsCount >= session.maxAttempts) {
+        if (targetIssue) targetIssue.status = 'needs_review';
+        session.stage = 'FAILED';
+        session.status = 'awaiting_approval';
+        session.requiresHumanInput = true;
+        session.pauseReason = `Stopped after ${session.maxAttempts} attempts on "${session.currentIssueTitle}" without passing verification. Manual review required.`;
+        workerState.status = 'awaiting_approval';
+        workerState.currentStage = 'FAILED';
+        addAuditEntry('FAILED', 'Stopped: max 3 attempts reached', session.pauseReason, 'system');
+      } else if (session.targetType === 'website_url' && !hasAnalysisErrors) {
+        // Hold for human to apply the AI-generated fix in AI Studio Build before re-inspecting live site
+        if (targetIssue) targetIssue.status = 'awaiting_approval';
+        session.stage = 'VERIFY';
+        session.status = 'awaiting_approval';
+        session.requiresHumanInput = true;
+        session.requiresProductionApproval = true;
+        session.pauseReason = 'Fix suggestion generated and saved. Apply the fix in AI Studio Build / your server, then click Approve & Re-Verify.';
+        workerState.status = 'awaiting_approval';
+        workerState.currentStage = 'VERIFY';
+        addAuditEntry('PAUSED', 'Awaiting fix deployment & approval', session.pauseReason, 'system');
+      } else if (session.targetType === 'error_report' && currentAttempt?.approvalStatus !== 'approved') {
+        if (targetIssue) targetIssue.status = 'awaiting_approval';
+        session.stage = 'VERIFY';
+        session.status = 'awaiting_approval';
+        session.requiresHumanInput = true;
+        session.requiresProductionApproval = true;
+        session.pauseReason = 'Static check passed. Review proposed code diffs and click Approve & Re-Verify to confirm fix.';
+        workerState.status = 'awaiting_approval';
+        workerState.currentStage = 'VERIFY';
+        addAuditEntry('PAUSED', 'Awaiting production approval', session.pauseReason, 'system');
+      } else {
+        session.stage = 'GENERATE_PROMPT';
+        workerState.currentStage = 'GENERATE_PROMPT';
+        addAuditEntry('REPEAT', 'Retrying unresolved issue', `Starting retry attempt ${issueAttemptsCount + 1} of ${session.maxAttempts}.`, 'agent');
+        saveState();
+        await this.stepForward();
+      }
+    }
+
+    saveState();
+    return session;
+  },
+
+  // Task Manager Methods
+  getTasks(projectId?: string): AfterFixTask[] {
+    loadState();
+    if (projectId) {
+      return workerState.tasks.filter(t => t.projectId === projectId);
+    }
+    return workerState.tasks;
+  },
+
+  createTask(data: Omit<AfterFixTask, 'id' | 'createdAt' | 'updatedAt'>): AfterFixTask {
+    loadState();
+    const newTask: AfterFixTask = {
+      ...data,
+      id: `task-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    workerState.tasks.unshift(newTask);
+    saveState();
+    return newTask;
+  },
+
+  updateTask(id: string, updates: Partial<Omit<AfterFixTask, 'id' | 'createdAt'>>): AfterFixTask | null {
+    loadState();
+    const index = workerState.tasks.findIndex(t => t.id === id);
+    if (index === -1) return null;
+
+    workerState.tasks[index] = {
+      ...workerState.tasks[index],
+      ...updates,
+      updatedAt: new Date().toISOString(),
+    };
+    saveState();
+    return workerState.tasks[index];
+  },
+
+  async verifyTask(id: string): Promise<AfterFixTask | null> {
+    loadState();
+    const task = workerState.tasks.find(t => t.id === id);
+    if (!task) return null;
+
+    const blockingDeps = task.dependsOn
+      .map(depId => workerState.tasks.find(t => t.id === depId))
+      .filter((dep): dep is AfterFixTask => Boolean(dep && dep.status !== 'completed' && dep.status !== 'verified'));
+
+    if (blockingDeps.length > 0) {
+      task.status = 'blocked';
+      task.verificationNotes = `Blocked by unresolved dependencies: ${blockingDeps.map(d => d.title).join(', ')}.`;
+      task.updatedAt = new Date().toISOString();
+      saveState();
+      return task;
+    }
+
+    const linkedSession = task.sessionId
+      ? (workerState.activeSession?.id === task.sessionId
+          ? workerState.activeSession
+          : workerState.sessionsHistory.find(s => s.id === task.sessionId))
+      : undefined;
+
+    if (linkedSession?.targetType === 'website_url') {
+      try {
+        const scan = await performWebsiteScan(linkedSession.target);
+        task.status = 'verified';
+        task.verifiedAt = new Date().toISOString();
+        task.verificationNotes = `Verified against ${linkedSession.target}: HTTP ${scan.summary.statusCode} (${scan.summary.responseTimeMs}ms), ${scan.findings.length} open finding(s), 0 blocking dependencies.`;
+        addAuditEntry(workerState.currentStage, 'Task verified via live scan', `${task.title}: ${task.verificationNotes}`, 'agent');
+      } catch (err: unknown) {
+        task.status = 'blocked';
+        task.verificationNotes = `Verification re-scan failed: ${err instanceof Error ? err.message : 'Network error'}.`;
+      }
+    } else {
+      try {
+        await execFileAsync('npx', ['tsc', '--noEmit'], { cwd: PROJECT_ROOT, timeout: 15000 });
+        task.status = 'verified';
+        task.verifiedAt = new Date().toISOString();
+        task.verificationNotes = `Verified: all ${task.dependsOn.length} dependency task(s) satisfied and tsc --noEmit passed.`;
+        addAuditEntry(workerState.currentStage, 'Task verified via static check', `${task.title}: ${task.verificationNotes}`, 'agent');
+      } catch (err: unknown) {
+        task.status = 'blocked';
+        task.verificationNotes = `Verification failed during tsc --noEmit: ${err instanceof Error ? err.message : 'Type error'}.`;
+      }
+    }
+
+    task.updatedAt = new Date().toISOString();
+    saveState();
+    return task;
+  },
+
+  deleteTask(id: string): boolean {
+    loadState();
+    const initial = workerState.tasks.length;
+    workerState.tasks = workerState.tasks.filter(t => t.id !== id);
+    if (workerState.tasks.length !== initial) {
+      saveState();
+      return true;
+    }
+    return false;
+  },
+
+  async executeScheduledCycle(): Promise<{ ran: boolean; status: string; summary: string }> {
+    loadState();
+    const targetUrl = workerState.schedule.targetUrl;
+    if (!targetUrl) {
+      return { ran: false, status: 'failed', summary: 'No targetUrl configured for scheduled inspection.' };
+    }
+
+    const startTime = Date.now();
+    workerState.schedule.lastRunAt = new Date().toISOString();
+    workerState.schedule.lastRunStatus = 'running';
+    workerState.schedule.nextRunAt = new Date(Date.now() + workerState.schedule.intervalMinutes * 60000).toISOString();
+    saveState();
+
+    try {
+      const session = await this.startSession(
+        targetUrl,
+        'website_url',
+        workerState.schedule.projectId || workerState.activeProjectId,
+        workerState.activeProjectName
+      );
+      const durationMs = Date.now() - startTime;
+      workerState.schedule.lastRunStatus = session.status === 'error' ? 'failed' : 'success';
+      workerState.schedule.lastRunDurationMs = durationMs;
+      workerState.schedule.runCount = (workerState.schedule.runCount || 0) + 1;
+      workerState.schedule.lastRunSummary = `Executed at ${new Date().toISOString()} (${durationMs}ms): ${session.remainingIssuesCount} open issue(s), stage=${session.stage}.`;
+      addAuditEntry(
+        session.stage,
+        'Background scheduler executed inspection',
+        workerState.schedule.lastRunSummary,
+        'system'
+      );
+      saveState();
+      return { ran: true, status: workerState.schedule.lastRunStatus, summary: workerState.schedule.lastRunSummary };
+    } catch (err: unknown) {
+      const durationMs = Date.now() - startTime;
+      const errMsg = err instanceof Error ? err.message : 'Scheduler run error';
+      workerState.schedule.lastRunStatus = 'failed';
+      workerState.schedule.lastRunDurationMs = durationMs;
+      workerState.schedule.runCount = (workerState.schedule.runCount || 0) + 1;
+      workerState.schedule.lastRunSummary = `Failed after ${durationMs}ms: ${errMsg}`;
+      addAuditEntry('FAILED', 'Background scheduler run failed', errMsg, 'system');
+      saveState();
+      return { ran: true, status: 'failed', summary: errMsg };
+    }
+  }
+};
+
+// Initialize persistent cloud worker loop
+let schedulerInterval: NodeJS.Timeout | null = null;
+export function initScheduler(): void {
+  loadState(true);
+  if (schedulerInterval) clearInterval(schedulerInterval);
+
+  workerState.schedule.workerHeartbeatAt = new Date().toISOString();
+  saveState();
+
+  schedulerInterval = setInterval(async () => {
+    try {
+      loadState();
+      workerState.schedule.workerHeartbeatAt = new Date().toISOString();
+
+      if (!workerState.schedule.enabled || !workerState.schedule.nextRunAt) {
+        saveState();
+        return;
+      }
+
+      const nextRun = new Date(workerState.schedule.nextRunAt).getTime();
+      if (Date.now() >= nextRun && workerState.schedule.lastRunStatus !== 'running') {
+        console.log('[CloudWorker] Scheduled inspection triggered for:', workerState.schedule.targetUrl);
+        await agentWorker.executeScheduledCycle();
+      } else {
+        saveState();
+      }
+    } catch (err) {
+      console.error('[CloudWorker] Scheduler error:', err);
+    }
+  }, 15000);
+}
+
+initScheduler();
