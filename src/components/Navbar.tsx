@@ -1,6 +1,6 @@
 import React from 'react';
 import { Project, ServerStatus, AgentStatus, RepairStage } from '../types';
-import { Bug, ExternalLink, Sparkles, Globe, Bot } from 'lucide-react';
+import { Bug, ExternalLink, Sparkles, Bot, LogOut } from 'lucide-react';
 
 interface NavbarProps {
   projects: Project[];
@@ -9,6 +9,8 @@ interface NavbarProps {
   serverStatus: ServerStatus | null;
   agentStatus?: AgentStatus;
   activeStage?: RepairStage;
+  isAuthenticated?: boolean;
+  onSignOut?: () => void;
   onOpenNewReport: () => void;
   onOpenScanSite: () => void;
   onOpenAgent: () => void;
@@ -19,13 +21,12 @@ export const Navbar: React.FC<NavbarProps> = ({
   projects,
   activeProjectId,
   onSelectProject,
-  serverStatus,
   agentStatus = 'idle',
   activeStage = 'IDLE',
+  isAuthenticated = false,
+  onSignOut,
   onOpenNewReport,
-  onOpenScanSite,
   onOpenAgent,
-  onOpenProjects,
 }) => {
   return (
     <header className="sticky top-0 z-30 bg-[#F8FAF6]/95 backdrop-blur-md border-b border-[#DDE5D6] px-3.5 py-2">
@@ -83,7 +84,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           >
             {projects.map(p => (
               <option key={p.id} value={p.id}>
-                📁 {p.name}
+                {p.name}
               </option>
             ))}
           </select>
@@ -109,6 +110,16 @@ export const Navbar: React.FC<NavbarProps> = ({
             <span className="hidden sm:inline">+ Fix Bug</span>
             <span className="sm:hidden">+ Bug</span>
           </button>
+
+          {isAuthenticated && onSignOut && (
+            <button
+              onClick={onSignOut}
+              title="Lock operator session"
+              className="p-1.5 rounded-xl bg-white border border-[#CAD6C2] text-[#435534] hover:bg-[#EEF3EA] transition-colors"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
     </header>

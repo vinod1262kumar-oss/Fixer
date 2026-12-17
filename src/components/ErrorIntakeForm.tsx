@@ -17,6 +17,7 @@ import {
 interface ErrorIntakeFormProps {
   projects: Project[];
   activeProjectId: string;
+  authToken?: string | null;
   onReportCreated: (report: InvestigationReport) => void;
   onCancel?: () => void;
 }
@@ -24,6 +25,7 @@ interface ErrorIntakeFormProps {
 export const ErrorIntakeForm: React.FC<ErrorIntakeFormProps> = ({
   projects,
   activeProjectId,
+  authToken,
   onReportCreated,
   onCancel,
 }) => {
@@ -129,7 +131,7 @@ export const ErrorIntakeForm: React.FC<ErrorIntakeFormProps> = ({
     };
 
     try {
-      const result = await runInvestigation(inputPayload);
+      const result = await runInvestigation(inputPayload, authToken);
 
       const firstLine = errorMessage.trim().split('\n')[0];
       const title = firstLine.length > 60 ? `${firstLine.slice(0, 57)}...` : firstLine;

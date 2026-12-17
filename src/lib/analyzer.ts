@@ -130,7 +130,7 @@ ${analysis.verificationTests.map((t, i) => `${i + 1}. ${t}`).join('\n')}
 `;
 }
 
-export async function runInvestigation(input: AnalysisInput): Promise<{
+export async function runInvestigation(input: AnalysisInput, authToken?: string | null): Promise<{
   mode: 'gemini-4-hydrogen' | 'deterministic-rules' | 'fallback-rules';
   likelyRootCause: string;
   evidenceAnalysis: string;
@@ -144,9 +144,14 @@ export async function runInvestigation(input: AnalysisInput): Promise<{
 }> {
   // Try server API first
   try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) {
+      headers.Authorization = `Bearer ${authToken}`;
+    }
+
     const res = await fetch('/api/analyze-error', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(input),
     });
 
@@ -237,10 +242,15 @@ export async function runInvestigation(input: AnalysisInput): Promise<{
   };
 }
 
-export async function scanWebsite(url: string) {
+export async function scanWebsite(url: string, authToken?: string | null) {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authToken) {
+    headers.Authorization = `Bearer ${authToken}`;
+  }
+
   const res = await fetch('/api/scan-website', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({ url }),
   });
 
@@ -262,22 +272,27 @@ export function generateScanRepairPrompt(
     likelyCause: string;
     suggestedFix: string;
     affectedUrl: string;
+    reproductionSteps?: string[];
   }>
 ): string {
-  const criticalAndHigh = findings.filter(f => f.severity === 'critical' || f.severity === 'high');
-  const others = findings.filter(f => f.severity !== 'critical' && f.severity !== 'high');
-
-  const repairs = findings.slice(0, 6).map((f, i) => `${i + 1}. [${f.title}]: ${f.suggestedFix}`);
+  const repairs = findings.slice(0, 8).map((f, i) => `${i + 1}. [${f.title}]: ${f.suggestedFix}`);
 
   return `# GOOGLE AI STUDIO REPAIR DIRECTIVE — WEBSITE AUDIT
 
 ## 1. PROJECT CONTEXT
 - Project: ${projectName}
 - Target Website: ${scannedUrl}
-- Audit Scope: Real-time HTTP scan (Headers, SEO, Accessibility, Broken Links & Images)
+- Audit Scope: Real Chromium browser inspection (Desktop 1280x800 + Mobile 390x844, Console/Network, Headers, SEO, Accessibility, Broken Assets)
 
 ## 2. DETECTED ISSUES SUMMARY (${findings.length} findings)
-${findings.map((f, i) => `${i + 1}. [${f.severity.toUpperCase()}] ${f.title}\n   - Affected URL: ${f.affectedUrl}\n   - Evidence: ${f.evidence}\n   - Cause: ${f.likelyCause}`).join('\n\n')}
+${findings
+  .map(
+    (f, i) =>
+      `${i + 1}. [${f.severity.toUpperCase()}] ${f.title}\n   - Affected URL: ${f.affectedUrl}\n   - Evidence: ${f.evidence}\n   - Cause: ${f.likelyCause}${
+        f.reproductionSteps?.length ? `\n   - Reproduction: ${f.reproductionSteps.join(' -> ')}` : ''
+      }`
+  )
+  .join('\n\n')}
 
 ## 3. SUSPECTED FILES & CONFIGURATIONS
 - index.html (Head tags, lang attributes, meta description, title)

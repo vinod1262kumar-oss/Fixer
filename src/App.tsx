@@ -25,7 +25,9 @@ import {
   Globe, 
   FileCode2, 
   ListFilter, 
-  FolderGit2
+  FolderGit2,
+  Lock,
+  ShieldAlert
 } from 'lucide-react';
 
 const initialDashboardState: AgentDashboardState = {
@@ -37,8 +39,13 @@ const initialDashboardState: AgentDashboardState = {
   activeSession: undefined,
   issues: [],
   detectedBugsCount: 0,
+  confirmedBugsCount: 0,
   verifiedFixesCount: 0,
   remainingIssuesCount: 0,
+  promptsGeneratedCount: 0,
+  pendingApprovalsCount: 0,
+  retryCount: 0,
+  unresolvedTasksCount: 0,
   aiStudioConnection: {
     available: false,
     method: 'manual_handoff',
@@ -67,6 +74,14 @@ export default function App() {
   const [serverStatus, setServerStatus] = useState<ServerStatus | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
+  // Operator Authentication State (Token held strictly in React memory, never persisted to localStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authNeedsSetup, setAuthNeedsSetup] = useState<boolean>(false);
+  const [authStatusLoaded, setAuthStatusLoaded] = useState<boolean>(false);
+  const [passcodeInput, setPasscodeInput] = useState<string>('');
+  const [authSubmitting, setAuthSubmitting] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   // Autonomous Agent and Task State
   const [dashboardState, setDashboardState] = useState<AgentDashboardState>(initialDashboardState);
   const [tasks, setTasks] = useState<AfterFixTask[]>([]);
@@ -78,13 +93,30 @@ export default function App() {
     }, 2500);
   };
 
-  // Sync Agent State and Task State from Backend
+  const authHeaders = useCallback(
+    (includeJson = true): Record<string, string> => {
+      const headers: Record<string, string> = {};
+      if (includeJson) headers['Content-Type'] = 'application/json';
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      return headers;
+    },
+    [authToken]
+  );
+
+  // Sync Agent State and Task State from Backend when authenticated
   const fetchAgentStateAndTasks = useCallback(async () => {
+    if (!authToken) return;
     try {
       const [agentRes, tasksRes] = await Promise.all([
-        fetch('/api/agent/state'),
-        fetch('/api/tasks'),
+        fetch('/api/agent/state', { headers: { Authorization: `Bearer ${authToken}` } }),
+        fetch('/api/tasks', { headers: { Authorization: `Bearer ${authToken}` } }),
       ]);
+
+      if (agentRes.status === 401 || tasksRes.status === 401) {
+        setAuthToken(null);
+        setAuthError('Session expired. Please enter your operator passcode.');
+        return;
+      }
 
       if (agentRes.ok) {
         const agentData = await agentRes.json();
@@ -100,9 +132,9 @@ export default function App() {
     } catch {
       // Background retry on next tick
     }
-  }, []);
+  }, [authToken]);
 
-  // Initialize data on mount
+  // Initialize local state and check backend health/auth status on mount
   useEffect(() => {
     const loadedProjects = storage.getProjects();
     const activeId = storage.getActiveProjectId();
@@ -118,27 +150,62 @@ export default function App() {
       setActiveReport(loadedReports[0]);
     }
 
-    // Check backend API status
     fetch('/api/status')
       .then(res => res.json())
       .then(data => {
         setServerStatus(data);
+        if (data?.auth) {
+          setAuthNeedsSetup(Boolean(data.auth.needsSetup));
+        }
+        setAuthStatusLoaded(true);
       })
       .catch(err => {
-        console.warn('Backend status check returned error, using local fallback:', err);
+        console.warn('Backend status check returned error:', err);
         setServerStatus({
           status: 'fallback',
           hasGeminiKey: false,
           model: 'deterministic-rules',
           timestamp: new Date().toISOString(),
         });
+        setAuthStatusLoaded(true);
       });
+  }, []);
 
-    // Initial agent sync and polling interval (3.5s)
+  // Poll agent state & tasks while authenticated
+  useEffect(() => {
+    if (!authToken) return;
     fetchAgentStateAndTasks();
     const interval = setInterval(fetchAgentStateAndTasks, 3500);
     return () => clearInterval(interval);
-  }, [fetchAgentStateAndTasks]);
+  }, [authToken, fetchAgentStateAndTasks]);
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passcodeInput.trim()) return;
+    setAuthSubmitting(true);
+    setAuthError(null);
+    try {
+      const endpoint = authNeedsSetup ? '/api/auth/setup' : '/api/auth/login';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: passcodeInput }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success || !data.token) {
+        setAuthError(data.error || 'Authentication failed.');
+        return;
+      }
+      setAuthToken(data.token);
+      setAuthNeedsSetup(false);
+      setPasscodeInput('');
+      showToast('Operator session unlocked.');
+    } catch (err: unknown) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to reach authentication server.');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
 
   // Project Actions
   const handleSelectProject = (id: string) => {
@@ -147,12 +214,13 @@ export default function App() {
     const p = projects.find(proj => proj.id === id);
     if (p) {
       showToast(`Active project: ${p.name}`);
-      // Notify backend agent worker of active project change
-      fetch('/api/agent/control', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'set_project', projectId: id, projectName: p.name }),
-      }).catch(() => {});
+      if (authToken) {
+        fetch('/api/agent/control', {
+          method: 'POST',
+          headers: authHeaders(true),
+          body: JSON.stringify({ action: 'set_project', projectId: id, projectName: p.name }),
+        }).catch(() => {});
+      }
     }
   };
 
@@ -187,7 +255,7 @@ export default function App() {
       const activeProj = projects.find(p => p.id === activeProjectId);
       const res = await fetch('/api/agent/control', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify({
           action,
           projectId: activeProjectId || 'proj-wintershield',
@@ -195,6 +263,10 @@ export default function App() {
           ...payload,
         }),
       });
+      if (res.status === 401) {
+        setAuthToken(null);
+        return;
+      }
       const data = await res.json();
       if (data.success) {
         if (data.state) setDashboardState(data.state);
@@ -212,12 +284,16 @@ export default function App() {
     try {
       const res = await fetch('/api/agent/submit-response', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify({
           responseText,
           source: 'ai_studio_manual',
         }),
       });
+      if (res.status === 401) {
+        setAuthToken(null);
+        return;
+      }
       const data = await res.json();
       if (data.success) {
         if (data.state) setDashboardState(data.state);
@@ -236,8 +312,12 @@ export default function App() {
       showToast('Running automated verification checks...');
       const res = await fetch('/api/agent/verify', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
       });
+      if (res.status === 401) {
+        setAuthToken(null);
+        return;
+      }
       const data = await res.json();
       if (data.success) {
         if (data.state) setDashboardState(data.state);
@@ -255,12 +335,16 @@ export default function App() {
     try {
       const res = await fetch('/api/agent/schedule', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify({
           ...schedule,
           projectId: activeProjectId,
         }),
       });
+      if (res.status === 401) {
+        setAuthToken(null);
+        return;
+      }
       const data = await res.json();
       if (data.success) {
         if (data.state) setDashboardState(data.state);
@@ -278,8 +362,12 @@ export default function App() {
       showToast('Executing background scheduler cycle...');
       const res = await fetch('/api/agent/scheduler/run-now', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
       });
+      if (res.status === 401) {
+        setAuthToken(null);
+        return;
+      }
       const data = await res.json();
       if (data.success) {
         if (data.state) setDashboardState(data.state);
@@ -298,9 +386,13 @@ export default function App() {
     try {
       const res = await fetch('/api/tasks', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify(taskData),
       });
+      if (res.status === 401) {
+        setAuthToken(null);
+        return;
+      }
       const data = await res.json();
       if (data.success) {
         showToast(`Task created: "${taskData.title.slice(0, 25)}..."`);
@@ -317,9 +409,13 @@ export default function App() {
     try {
       const res = await fetch('/api/tasks/update', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify({ id, updates }),
       });
+      if (res.status === 401) {
+        setAuthToken(null);
+        return;
+      }
       const data = await res.json();
       if (data.success) {
         showToast('Task updated.');
@@ -337,9 +433,13 @@ export default function App() {
       showToast('Verifying task requirements...');
       const res = await fetch('/api/tasks/verify', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify({ id }),
       });
+      if (res.status === 401) {
+        setAuthToken(null);
+        return;
+      }
       const data = await res.json();
       if (data.success) {
         showToast(`Task verified: ${data.task?.title?.slice(0, 20)}...`);
@@ -356,9 +456,13 @@ export default function App() {
     try {
       const res = await fetch('/api/tasks/delete', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(true),
         body: JSON.stringify({ id }),
       });
+      if (res.status === 401) {
+        setAuthToken(null);
+        return;
+      }
       const data = await res.json();
       if (data.success) {
         showToast('Task removed.');
@@ -512,6 +616,8 @@ export default function App() {
         serverStatus={serverStatus}
         agentStatus={dashboardState.status}
         activeStage={dashboardState.currentStage}
+        isAuthenticated={Boolean(authToken)}
+        onSignOut={() => setAuthToken(null)}
         onOpenNewReport={() => setActiveTab('investigate')}
         onOpenScanSite={() => setActiveTab('scan')}
         onOpenAgent={() => setActiveTab('agent')}
@@ -520,6 +626,63 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 max-w-4xl w-full mx-auto p-3.5 sm:p-5 pb-20 md:pb-8">
+        {!authToken ? (
+          <div className="max-w-md mx-auto mt-8 bg-white/95 backdrop-blur-md rounded-2xl border border-[#D5DFCE] p-6 shadow-sm space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#445533] text-white flex items-center justify-center shrink-0">
+                <Lock className="w-5 h-5 text-[#E2EBD8]" />
+              </div>
+              <div>
+                <h1 className="text-base font-bold text-[#1C2618]">
+                  {authNeedsSetup ? 'Set Operator Passcode' : 'Operator Sign In'}
+                </h1>
+                <p className="text-xs text-[#5D6F50]">
+                  {authNeedsSetup
+                    ? 'First-run security setup: claim an operator passcode (min 8 chars) to protect browser automation and repair controls.'
+                    : 'Enter your StudioFix operator passcode to access automation, website scans, and repair tools.'}
+                </p>
+              </div>
+            </div>
+
+            {authError && (
+              <div className="p-3 rounded-xl bg-[#FDEEEE] border border-[#F3C4C4] text-[#A22222] text-xs flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>{authError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleAuthSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-[#293620] mb-1">
+                  Operator Passcode
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={authNeedsSetup ? 8 : 1}
+                  autoFocus
+                  value={passcodeInput}
+                  onChange={e => setPasscodeInput(e.target.value)}
+                  placeholder={authNeedsSetup ? 'Create passcode (8+ characters)' : 'Enter operator passcode'}
+                  className="w-full px-3.5 py-2.5 text-sm rounded-xl bg-[#FAFBF9] border border-[#CCD8C4] focus:outline-hidden focus:ring-2 focus:ring-[#445533] text-[#1D2719]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={authSubmitting || !authStatusLoaded || !passcodeInput.trim()}
+                className="w-full py-2.5 rounded-xl bg-[#445533] hover:bg-[#344226] text-white text-xs font-bold shadow-xs transition-colors disabled:opacity-50"
+              >
+                {authSubmitting
+                  ? 'Verifying...'
+                  : authNeedsSetup
+                  ? 'Claim Operator Passcode & Unlock'
+                  : 'Unlock StudioFix Console'}
+              </button>
+            </form>
+          </div>
+        ) : (
+        <>
         {/* Desktop Segmented Navigation Tabs */}
         <div className="hidden md:flex items-center justify-between mb-4 border-b border-[#E3ECE0] pb-2">
           <div className="overflow-x-auto no-scrollbar flex items-center gap-1 bg-[#EAEFE6] p-1 rounded-xl border border-[#D5DFCE] max-w-full">
@@ -637,6 +800,7 @@ export default function App() {
             projects={projects}
             reports={reports}
             activeProjectId={activeProjectId}
+            authToken={authToken}
             onControl={handleAgentControl}
             onSubmitResponse={handleAgentSubmitResponse}
             onRunVerification={handleAgentRunVerification}
@@ -665,6 +829,7 @@ export default function App() {
           <ErrorIntakeForm
             projects={projects}
             activeProjectId={activeProjectId}
+            authToken={authToken}
             onReportCreated={handleReportCreated}
             onCancel={reports.length > 0 ? () => setActiveTab('reports') : undefined}
           />
@@ -675,6 +840,7 @@ export default function App() {
           <WebsiteScanner
             projects={projects}
             activeProjectId={activeProjectId}
+            authToken={authToken}
             onScanCompleted={handleScanCompleted}
             onOpenPromptWithDirective={handleOpenPromptWithDirective}
           />
@@ -758,17 +924,21 @@ export default function App() {
             onDeleteProject={handleDeleteProject}
           />
         )}
+        </>
+        )}
       </main>
 
       {/* Android Mobile Bottom Navigation Bar */}
-      <MobileBottomNav
-        activeTab={activeTab}
-        onChangeTab={setActiveTab}
-        hasActivePrompt={Boolean(activeReport)}
-        totalHistoryCount={reports.filter(r => r.status !== 'fixed' && r.status !== 'rejected').length + scans.filter(s => s.status !== 'fixed' && s.status !== 'rejected').length}
-        agentStatus={dashboardState.status}
-        pendingTasksCount={pendingTasksCount}
-      />
+      {authToken && (
+        <MobileBottomNav
+          activeTab={activeTab}
+          onChangeTab={setActiveTab}
+          hasActivePrompt={Boolean(activeReport)}
+          totalHistoryCount={reports.filter(r => r.status !== 'fixed' && r.status !== 'rejected').length + scans.filter(s => s.status !== 'fixed' && s.status !== 'rejected').length}
+          agentStatus={dashboardState.status}
+          pendingTasksCount={pendingTasksCount}
+        />
+      )}
 
       {/* Clean Toast Notification */}
       {toastMessage && (

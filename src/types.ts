@@ -63,12 +63,27 @@ export interface InvestigationReport {
 
 export interface ScanFinding {
   id: string;
-  category: 'security' | 'accessibility' | 'seo' | 'broken-links' | 'performance' | 'http';
+  category:
+    | 'security'
+    | 'accessibility'
+    | 'seo'
+    | 'broken-links'
+    | 'performance'
+    | 'http'
+    | 'javascript'
+    | 'network'
+    | 'responsive'
+    | 'interactive';
   severity: Severity;
   title: string;
+  description?: string;
   affectedUrl: string;
   evidence: string;
+  reproductionSteps?: string[];
+  screenshotRef?: string;
+  logRef?: string;
   likelyCause: string;
+  confidence?: 'confirmed' | 'possible';
   suggestedFix: string;
 }
 
@@ -79,6 +94,7 @@ export interface WebsiteScanSummary {
   statusText: string;
   responseTimeMs: number;
   contentType: string;
+  inspectionEngine?: 'playwright-chromium' | 'http-fallback';
   pageTitle?: string;
   metaDescription?: string;
   htmlLang?: string;
@@ -87,6 +103,13 @@ export interface WebsiteScanSummary {
   imagesChecked: number;
   brokenImagesCount: number;
   missingAltCount: number;
+  consoleErrorsCount?: number;
+  failedRequestsCount?: number;
+  responsiveIssuesCount?: number;
+  interactiveChecksCount?: number;
+  formsAuditedCount?: number;
+  desktopScreenshotUrl?: string;
+  mobileScreenshotUrl?: string;
   securityHeadersScore: {
     passed: number;
     total: number;
@@ -164,6 +187,8 @@ export interface TrackedIssue {
   affectedUrl?: string;
   likelyCause?: string;
   suggestedFix?: string;
+  confidence?: 'confirmed' | 'possible';
+  screenshotRef?: string;
   beforeEvidence?: string;
   afterEvidence?: string;
   attemptsCount: number;
@@ -190,6 +215,11 @@ export interface ResponseAnalysis {
   unresolvedErrors: string[];
   missingTests: string[];
   diffBlocksCount: number;
+  validProposedChange?: boolean;
+  withinAuthorizedScope?: boolean;
+  scopeViolations?: string[];
+  secretExposureDetected?: boolean;
+  secretFindings?: string[];
   comparisonNotes: string;
   needsFollowupCycle: boolean;
   codeDiffSummary?: string;
@@ -202,9 +232,21 @@ export interface VerificationEvidence {
   evidence: string;
   beforeEvidence?: string;
   afterEvidence?: string;
+  beforeScreenshotUrl?: string;
+  afterScreenshotUrl?: string;
+  remainingErrorsCount?: number;
   reinspectedUrl?: string;
   regressionsFound: string[];
   outcome: 'FIXED' | 'UNRESOLVED' | 'NEEDS_REVIEW';
+}
+
+export interface WorkspaceApplyResult {
+  applied: boolean;
+  workspacePath: string;
+  branchOrPatchId: string;
+  filesWritten: string[];
+  summary: string;
+  requiresManualSync: boolean;
 }
 
 export interface RepairAttempt {
@@ -217,6 +259,7 @@ export interface RepairAttempt {
   responseText?: string;
   approvalStatus?: 'pending' | 'approved' | 'rejected';
   analysis?: ResponseAnalysis;
+  workspaceApply?: WorkspaceApplyResult;
   verification?: VerificationEvidence;
 }
 
@@ -231,8 +274,10 @@ export interface RepairSession {
   currentIssueId?: string;
   currentIssueTitle?: string;
   detectedIssues?: ScanFinding[];
+  beforeScreenshotUrl?: string;
   attempts: RepairAttempt[];
   maxAttempts: number;
+  promptsGeneratedCount?: number;
   detectedIssuesCount: number;
   verifiedFixesCount: number;
   remainingIssuesCount: number;
@@ -277,8 +322,13 @@ export interface AgentDashboardState {
   recentSessions?: RepairSession[];
   issues: TrackedIssue[];
   detectedBugsCount: number;
+  confirmedBugsCount: number;
   verifiedFixesCount: number;
   remainingIssuesCount: number;
+  promptsGeneratedCount: number;
+  pendingApprovalsCount: number;
+  retryCount: number;
+  unresolvedTasksCount: number;
   aiStudioConnection: {
     available: boolean;
     method: 'server_gemini_api' | 'manual_handoff';

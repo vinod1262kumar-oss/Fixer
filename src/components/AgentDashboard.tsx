@@ -3,11 +3,11 @@ import {
   Project,
   InvestigationReport,
   RepairStage,
-  AgentStatus,
   AgentDashboardState,
   RepairSession,
   TrackedIssue
 } from '../types';
+import { AuthImage } from './AuthImage';
 import {
   Sparkles,
   Play,
@@ -19,7 +19,6 @@ import {
   Check,
   ShieldCheck,
   AlertTriangle,
-  Clock,
   Bot,
   Activity,
   FileCode2,
@@ -35,6 +34,7 @@ interface AgentDashboardProps {
   projects: Project[];
   reports?: InvestigationReport[];
   activeProjectId: string;
+  authToken: string | null;
   onControl: (
     action: 'start' | 'pause' | 'resume' | 'stop' | 'step' | 'approve' | 'reject' | 'set_mode',
     payload?: { target?: string; targetType?: 'website_url' | 'error_report'; mode?: 'auto_gemini_api' | 'manual_handoff'; reason?: string }
@@ -62,6 +62,7 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({
   projects,
   reports = [],
   activeProjectId,
+  authToken,
   onControl,
   onSubmitResponse,
   onRunVerification,
@@ -334,30 +335,36 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({
           </div>
         </div>
 
-        {/* 5 Metric Counters including Next Inspection */}
+        {/* Backend-Driven Automation Metrics Grid */}
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
           <div className="p-2.5 rounded-xl bg-[#F7FAF4] border border-[#DEE6D8]">
-            <span className="text-[10px] text-[#556947] block font-medium">Bugs Detected</span>
-            <span className="text-base font-bold text-[#1F2918]">{dashboard.detectedBugsCount}</span>
+            <span className="text-[10px] text-[#556947] block font-medium">Issues / Confirmed</span>
+            <span className="text-sm font-bold text-[#1F2918]">
+              {dashboard.detectedBugsCount} total · {dashboard.confirmedBugsCount} confirmed
+            </span>
           </div>
           <div className="p-2.5 rounded-xl bg-[#F7FAF4] border border-[#DEE6D8]">
             <span className="text-[10px] text-[#556947] block font-medium">Verified Fixes</span>
-            <span className="text-base font-bold text-[#2D5A1E]">{dashboard.verifiedFixesCount}</span>
+            <span className="text-sm font-bold text-[#2D5A1E]">
+              {dashboard.verifiedFixesCount} fixed · {dashboard.remainingIssuesCount} open
+            </span>
           </div>
           <div className="p-2.5 rounded-xl bg-[#F7FAF4] border border-[#DEE6D8]">
-            <span className="text-[10px] text-[#556947] block font-medium">Remaining Issues</span>
-            <span className="text-base font-bold text-[#975819]">{dashboard.remainingIssuesCount}</span>
+            <span className="text-[10px] text-[#556947] block font-medium">Prompts &amp; Retries</span>
+            <span className="text-sm font-bold text-[#1F2918]">
+              {dashboard.promptsGeneratedCount} prompts · {dashboard.retryCount}/{activeSession?.maxAttempts || 3} retry
+            </span>
           </div>
           <div className="p-2.5 rounded-xl bg-[#F7FAF4] border border-[#DEE6D8]">
-            <span className="text-[10px] text-[#556947] block font-medium">AI Studio Connection</span>
-            <span className="text-xs font-bold text-[#2C3822] flex items-center gap-1 truncate" title={dashboard.aiStudioConnection.method}>
-              <span className="w-1.5 h-1.5 rounded-full bg-[#445533]" />
-              {dashboard.aiStudioConnection.available ? 'Gemini API Active' : 'Manual Handoff'}
+            <span className="text-[10px] text-[#556947] block font-medium">Approvals &amp; Queue</span>
+            <span className={`text-sm font-bold ${dashboard.pendingApprovalsCount > 0 ? 'text-[#975819]' : 'text-[#2C3822]'}`}>
+              {dashboard.pendingApprovalsCount} pending · {dashboard.unresolvedTasksCount} tasks
             </span>
           </div>
           <div className="p-2.5 rounded-xl bg-[#F7FAF4] border border-[#DEE6D8] col-span-2 sm:col-span-1">
-            <span className="text-[10px] text-[#556947] block font-medium">Next Inspection</span>
+            <span className="text-[10px] text-[#556947] block font-medium">AI &amp; Next Schedule</span>
             <span className="text-xs font-bold text-[#2C3822] truncate block">
+              {dashboard.aiStudioConnection.available ? 'Gemini Active' : 'Manual'} ·{' '}
               {dashboard.schedule.enabled && dashboard.schedule.nextRunAt
                 ? new Date(dashboard.schedule.nextRunAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
                 : 'Manual Only'}
@@ -493,6 +500,43 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({
             )}
           </div>
 
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+              <span
+                className={`px-2 py-0.5 rounded font-semibold ${
+                  currentAttempt.analysis.withinAuthorizedScope === false
+                    ? 'bg-[#FDEEEE] text-[#9A2121]'
+                    : 'bg-[#EBF3E6] text-[#294819]'
+                }`}
+              >
+                Scope: {currentAttempt.analysis.withinAuthorizedScope === false ? 'VIOLATION' : 'OK'}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded font-semibold ${
+                  currentAttempt.analysis.secretExposureDetected
+                    ? 'bg-[#FDEEEE] text-[#9A2121]'
+                    : 'bg-[#EBF3E6] text-[#294819]'
+                }`}
+              >
+                Secrets: {currentAttempt.analysis.secretExposureDetected ? 'EXPOSED' : 'CLEAN'}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded font-semibold ${
+                  currentAttempt.analysis.validProposedChange === false
+                    ? 'bg-[#FFF4E5] text-[#9A5B18]'
+                    : 'bg-[#EBF3E6] text-[#294819]'
+                }`}
+              >
+                Patch Format: {currentAttempt.analysis.validProposedChange === false ? 'INCOMPLETE' : 'VALID'}
+              </span>
+            </div>
+
+            {currentAttempt.workspaceApply && (
+              <div className="p-2.5 rounded-xl bg-[#F4F8F0] border border-[#CCD8C4] text-[11px] text-[#2C3822] space-y-0.5">
+                <div className="font-bold">Isolated Sandbox Patch ({currentAttempt.workspaceApply.branchOrPatchId})</div>
+                <div className="font-mono text-[10px] break-all">{currentAttempt.workspaceApply.summary}</div>
+              </div>
+            )}
+
           {currentAttempt.analysis.unresolvedErrors.length > 0 && (
             <div className="p-2.5 rounded-xl bg-[#FDEEEE] border border-[#ECCACA] text-xs text-[#9A2121]">
               <strong className="block mb-0.5">Unresolved Issues Flagged in Analysis:</strong>
@@ -524,13 +568,33 @@ export const AgentDashboard: React.FC<AgentDashboardProps> = ({
               </p>
               {(currentAttempt.verification.beforeEvidence || currentAttempt.verification.afterEvidence) && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
-                  <div className="p-2 rounded-lg bg-[#FFF8F0] border border-[#EADBBD]">
-                    <span className="font-bold text-[#8A4F13] block mb-0.5">Before Repair Evidence</span>
-                    <span className="text-[#5D4424] font-mono break-words">{currentAttempt.verification.beforeEvidence || 'Not recorded'}</span>
+                  <div className="p-2 rounded-lg bg-[#FFF8F0] border border-[#EADBBD] space-y-1.5">
+                    <span className="font-bold text-[#8A4F13] block">Before Repair Evidence</span>
+                    <span className="text-[#5D4424] font-mono break-words block">
+                      {currentAttempt.verification.beforeEvidence || 'Not recorded'}
+                    </span>
+                    {currentAttempt.verification.beforeScreenshotUrl && (
+                      <AuthImage
+                        src={currentAttempt.verification.beforeScreenshotUrl}
+                        alt="Before repair screenshot"
+                        authToken={authToken}
+                        className="w-full h-28 object-cover object-top rounded border border-[#EADBBD]"
+                      />
+                    )}
                   </div>
-                  <div className="p-2 rounded-lg bg-[#F4F8F0] border border-[#CCD8C4]">
-                    <span className="font-bold text-[#2D5A1E] block mb-0.5">After Repair Evidence</span>
-                    <span className="text-[#2C3822] font-mono break-words">{currentAttempt.verification.afterEvidence || 'Pending check'}</span>
+                  <div className="p-2 rounded-lg bg-[#F4F8F0] border border-[#CCD8C4] space-y-1.5">
+                    <span className="font-bold text-[#2D5A1E] block">After Repair Evidence</span>
+                    <span className="text-[#2C3822] font-mono break-words block">
+                      {currentAttempt.verification.afterEvidence || 'Pending check'}
+                    </span>
+                    {currentAttempt.verification.afterScreenshotUrl && (
+                      <AuthImage
+                        src={currentAttempt.verification.afterScreenshotUrl}
+                        alt="After repair screenshot"
+                        authToken={authToken}
+                        className="w-full h-28 object-cover object-top rounded border border-[#CCD8C4]"
+                      />
+                    )}
                   </div>
                 </div>
               )}

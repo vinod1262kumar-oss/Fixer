@@ -1,53 +1,57 @@
 import dns from 'dns';
 import net from 'net';
+import crypto from 'crypto';
 import { URL } from 'url';
+import type { ScanFinding, WebsiteScanSummary } from '../types.ts';
+import { runPlaywrightInspection, isPlaywrightAvailable } from './browserInspector.ts';
+import { logStructured } from './logger.ts';
 
-export interface ScanFinding {
-  id: string;
-  category: 'security' | 'accessibility' | 'seo' | 'broken-links' | 'performance' | 'http';
-  severity: 'critical' | 'high' | 'medium' | 'low';
-  title: string;
-  affectedUrl: string;
-  evidence: string;
-  likelyCause: string;
-  suggestedFix: string;
-}
-
-export interface WebsiteScanSummary {
-  url: string;
-  finalUrl: string;
-  statusCode: number;
-  statusText: string;
-  responseTimeMs: number;
-  contentType: string;
-  pageTitle?: string;
-  metaDescription?: string;
-  htmlLang?: string;
-  linksChecked: number;
-  brokenLinksCount: number;
-  imagesChecked: number;
-  brokenImagesCount: number;
-  missingAltCount: number;
-  securityHeadersScore: {
-    passed: number;
-    total: number;
-    headers: Record<string, { present: boolean; value?: string }>;
-  };
-  accessibilityChecks: {
-    hasHtmlLang: boolean;
-    hasTitle: boolean;
-    hasViewport: boolean;
-    inputsMissingLabelsCount: number;
-    buttonsMissingTextCount: number;
-  };
-}
+export type { ScanFinding, WebsiteScanSummary };
 
 export interface ScanResult {
   success: boolean;
+  scanId: string;
+  engine: 'playwright-chromium' | 'http-fallback';
   summary: WebsiteScanSummary;
   findings: ScanFinding[];
+  rawLogs?: string[];
   scannedAt: string;
+  cached?: boolean;
   notice: string;
+}
+
+export interface ScanOptions {
+  forceRefresh?: boolean;
+  captureScreenshots?: boolean;
+  signal?: AbortSignal;
+  internalTestOrigin?: string; // Strictly internal for automated unit/QA fixtures; never wired from HTTP endpoints
+}
+
+interface CacheEntry {
+  expiresAt: number;
+  result: ScanResult;
+}
+
+const scanCache = new Map<string, CacheEntry>();
+const CACHE_TTL_MS = 20_000;
+
+function isDomainAllowedByPolicy(hostname: string): boolean {
+  const raw = process.env.STUDIOFIX_ALLOWED_DOMAINS?.trim();
+  if (!raw) return true;
+  const allowlist = raw
+    .split(',')
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (allowlist.length === 0) return true;
+
+  const target = hostname.toLowerCase();
+  return allowlist.some(rule => {
+    if (rule.startsWith('*.')) {
+      const suffix = rule.slice(1);
+      return target.endsWith(suffix) || target === rule.slice(2);
+    }
+    return target === rule || target.endsWith(`.${rule}`);
+  });
 }
 
 function isPrivateIp(ip: string): boolean {
@@ -93,7 +97,10 @@ function isPrivateIp(ip: string): boolean {
   return true;
 }
 
-export async function validatePublicUrl(rawUrl: string): Promise<{ valid: boolean; url?: URL; error?: string }> {
+export async function validatePublicUrl(
+  rawUrl: string,
+  internalTestOrigin?: string
+): Promise<{ valid: boolean; url?: URL; error?: string }> {
   let parsed: URL;
   try {
     const withProto = rawUrl.startsWith('http://') || rawUrl.startsWith('https://') ? rawUrl : `https://${rawUrl}`;
@@ -106,7 +113,16 @@ export async function validatePublicUrl(rawUrl: string): Promise<{ valid: boolea
     return { valid: false, error: `Protocol "${parsed.protocol}" is not supported. Only http:// and https:// are allowed.` };
   }
 
+  // Strictly scoped local test fixture escape ONLY when explicit internalTestOrigin matches exact origin
+  if (internalTestOrigin && parsed.origin === internalTestOrigin) {
+    return { valid: true, url: parsed };
+  }
+
   const hostname = parsed.hostname.toLowerCase();
+
+  if (!isDomainAllowedByPolicy(hostname)) {
+    return { valid: false, error: `Domain "${hostname}" is not in STUDIOFIX_ALLOWED_DOMAINS.` };
+  }
 
   // Block localhost, internal, metadata endpoints
   if (
@@ -154,7 +170,7 @@ async function safeFetch(url: string, options: { method?: string; timeoutMs?: nu
     const res = await fetch(url, {
       method: options.method || 'GET',
       headers: {
-        'User-Agent': 'StudioFix-Scanner/1.0 (Google AI Studio Assistant; +https://aistudio.google.com/)',
+        'User-Agent': 'StudioFix-Scanner/2.0 (Google AI Studio Assistant; +https://aistudio.google.com/)',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/*,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.5',
       },
@@ -167,13 +183,61 @@ async function safeFetch(url: string, options: { method?: string; timeoutMs?: nu
   }
 }
 
-export async function performWebsiteScan(targetUrl: string): Promise<ScanResult> {
-  const val = await validatePublicUrl(targetUrl);
+export async function performWebsiteScan(targetUrl: string, options: ScanOptions = {}): Promise<ScanResult> {
+  const val = await validatePublicUrl(targetUrl, options.internalTestOrigin);
   if (!val.valid || !val.url) {
     throw new Error(val.error || 'Invalid URL');
   }
 
   const initialUrl = val.url.toString();
+
+  // Short cache for identical non-verification scans
+  if (!options.forceRefresh && !options.internalTestOrigin) {
+    const hit = scanCache.get(initialUrl);
+    if (hit && hit.expiresAt > Date.now()) {
+      return { ...hit.result, cached: true };
+    }
+  }
+
+  const scanId = `scan-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+
+  // Primary Engine: Real Playwright Chromium browser inspection
+  const browserReady = await isPlaywrightAvailable();
+  if (browserReady) {
+    try {
+      const browserOut = await runPlaywrightInspection({
+        scanId,
+        targetUrl: initialUrl,
+        validateSubrequestUrl: raw => validatePublicUrl(raw, options.internalTestOrigin),
+        captureScreenshots: options.captureScreenshots !== false,
+        signal: options.signal,
+      });
+
+      const result: ScanResult = {
+        success: true,
+        scanId,
+        engine: 'playwright-chromium',
+        summary: browserOut.summary,
+        findings: browserOut.findings,
+        rawLogs: browserOut.rawLogs,
+        scannedAt: new Date().toISOString(),
+        notice: 'Read-only real browser inspection (Chromium desktop 1280x800 + mobile 390x844). Passing automated checks does not guarantee zero defects across untested user flows or authenticated routes.',
+      };
+
+      if (!options.internalTestOrigin) {
+        scanCache.set(initialUrl, { expiresAt: Date.now() + CACHE_TTL_MS, result });
+      }
+      return result;
+    } catch (browserErr: unknown) {
+      if (options.signal?.aborted) {
+        throw browserErr;
+      }
+      logStructured('warn', 'scanner', 'playwright_fallback_to_http', {
+        targetUrl: initialUrl,
+        error: browserErr instanceof Error ? browserErr.message : 'Browser launch/navigation error',
+      });
+    }
+  }
   const targetHost = val.url.hostname;
   const startTime = Date.now();
 
@@ -616,6 +680,7 @@ export async function performWebsiteScan(targetUrl: string): Promise<ScanResult>
     statusText,
     responseTimeMs,
     contentType,
+    inspectionEngine: 'http-fallback',
     pageTitle,
     metaDescription,
     htmlLang,
@@ -638,11 +703,17 @@ export async function performWebsiteScan(targetUrl: string): Promise<ScanResult>
     },
   };
 
-  return {
+  const fallbackResult: ScanResult = {
     success: true,
+    scanId,
+    engine: 'http-fallback',
     summary,
-    findings,
+    findings: findings.map(f => ({ ...f, confidence: f.confidence || 'confirmed' })),
     scannedAt: new Date().toISOString(),
-    notice: 'Read-only automated audit. Findings represent observed HTTP headers, markup attributes, and live resource responses.',
+    notice: 'Read-only automated HTTP audit fallback. Browser rendering engine unavailable for this request.',
   };
+  if (!options.internalTestOrigin) {
+    scanCache.set(initialUrl, { expiresAt: Date.now() + CACHE_TTL_MS, result: fallbackResult });
+  }
+  return fallbackResult;
 }

@@ -1,31 +1,25 @@
 import React, { useState } from 'react';
 import { Project, WebsiteScanReport, ScanFinding } from '../types';
 import { scanWebsite, generateScanRepairPrompt } from '../lib/analyzer';
-import { 
-  Globe, 
-  Search, 
-  ShieldCheck, 
-  AlertTriangle, 
-  CheckCircle2, 
-  XCircle, 
-  Clock, 
-  Sparkles, 
-  ExternalLink, 
-  ArrowRight,
-  ShieldAlert,
+import { AuthImage } from './AuthImage';
+import {
+  Globe,
+  Search,
+  AlertTriangle,
+  CheckCircle2,
+  Sparkles,
   Info,
-  Check,
   Zap,
   Lock,
-  Layers,
-  FileCode2,
   RefreshCw,
-  HelpCircle
+  Monitor,
+  Smartphone,
 } from 'lucide-react';
 
 interface WebsiteScannerProps {
   projects: Project[];
   activeProjectId: string;
+  authToken: string | null;
   onScanCompleted: (report: WebsiteScanReport) => void;
   onOpenPromptWithDirective: (promptMarkdown: string, title: string) => void;
 }
@@ -33,6 +27,7 @@ interface WebsiteScannerProps {
 export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
   projects,
   activeProjectId,
+  authToken,
   onScanCompleted,
   onOpenPromptWithDirective,
 }) => {
@@ -62,22 +57,20 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
 
     setError(null);
     setIsScanning(true);
-    setScanStep('Validating address & checking SSRF safety...');
+    setScanStep('Validating URL & SSRF policy before launching Chromium...');
+
+    const t1 = setTimeout(() => {
+      setScanStep('Opening desktop (1280x800) browser context & capturing telemetry...');
+    }, 800);
+    const t2 = setTimeout(() => {
+      setScanStep('Checking console errors, network requests, images & accessibility...');
+    }, 1900);
+    const t3 = setTimeout(() => {
+      setScanStep('Rendering mobile (390x844) viewport & capturing visual evidence...');
+    }, 3200);
 
     try {
-      setTimeout(() => {
-        if (isScanning) setScanStep('Connecting to server & measuring response time...');
-      }, 700);
-
-      setTimeout(() => {
-        if (isScanning) setScanStep('Auditing security headers & SEO meta tags...');
-      }, 1500);
-
-      setTimeout(() => {
-        if (isScanning) setScanStep('Checking same-domain links, images & accessibility attributes...');
-      }, 2500);
-
-      const data = await scanWebsite(trimmed);
+      const data = await scanWebsite(trimmed, authToken);
 
       const generatedPrompt = generateScanRepairPrompt(
         currentProject.name,
@@ -86,7 +79,7 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
       );
 
       const scanReport: WebsiteScanReport = {
-        id: `scan-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        id: data.scanId || `scan-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
         projectId: selectedProjectId,
         projectName: currentProject.name,
         scannedUrl: data.summary.finalUrl || trimmed,
@@ -103,13 +96,16 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
       console.error('Scan error:', err);
       setError(err instanceof Error ? err.message : 'Website scan failed. Please verify the URL.');
     } finally {
+      clearTimeout(t1);
+      clearTimeout(t2);
+      clearTimeout(t3);
       setIsScanning(false);
       setScanStep('');
     }
   };
 
   const handleCopyFinding = (finding: ScanFinding) => {
-    const text = `Issue: ${finding.title}\nSeverity: ${finding.severity.toUpperCase()}\nAffected URL: ${finding.affectedUrl}\nEvidence: ${finding.evidence}\nLikely Cause: ${finding.likelyCause}\nSuggested Fix: ${finding.suggestedFix}`;
+    const text = `Issue: ${finding.title}\nSeverity: ${finding.severity.toUpperCase()} (${(finding.confidence || 'confirmed').toUpperCase()})\nAffected URL: ${finding.affectedUrl}\nEvidence: ${finding.evidence}\nLikely Cause: ${finding.likelyCause}\nSuggested Fix: ${finding.suggestedFix}`;
     navigator.clipboard.writeText(text);
     setCopiedFindingId(finding.id);
     setTimeout(() => setCopiedFindingId(null), 2000);
@@ -117,11 +113,9 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
 
   const handleGeneratePromptFromScan = () => {
     if (!activeReport) return;
-    const prompt = activeReport.studioRepairPrompt || generateScanRepairPrompt(
-      activeReport.projectName,
-      activeReport.scannedUrl,
-      activeReport.findings
-    );
+    const prompt =
+      activeReport.studioRepairPrompt ||
+      generateScanRepairPrompt(activeReport.projectName, activeReport.scannedUrl, activeReport.findings);
     onOpenPromptWithDirective(prompt, `Website Audit Fix — ${activeReport.scannedUrl}`);
   };
 
@@ -140,14 +134,14 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
               <Globe className="w-4 h-4 text-[#E2EBD8]" />
             </div>
             <div>
-              <h2 className="text-sm sm:text-base font-bold text-[#1C2618]">Real Website Scanner</h2>
+              <h2 className="text-sm sm:text-base font-bold text-[#1C2618]">Real Browser Website Inspector</h2>
               <p className="text-xs text-[#5D6F50]">
-                Live HTTP audit of headers, broken links, images, accessibility, and SEO.
+                Playwright Chromium desktop &amp; mobile audit: JS errors, failed requests, broken images, layout overflow &amp; security headers.
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 text-[11px] text-[#4F6440] font-medium bg-[#EEF3EA] px-2.5 py-1 rounded-lg">
+          <div className="flex items-center gap-1.5 text-[11px] text-[#4F6440] font-medium bg-[#EEF3EA] px-2.5 py-1 rounded-lg shrink-0">
             <Lock className="w-3 h-3 text-[#445533]" />
             <span>SSRF Safe</span>
           </div>
@@ -177,7 +171,7 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
               >
                 {projects.map(p => (
                   <option key={p.id} value={p.id}>
-                    📁 {p.name}
+                    {p.name}
                   </option>
                 ))}
               </select>
@@ -190,19 +184,18 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
                 {isScanning ? (
                   <>
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>Scanning...</span>
+                    <span>Inspecting...</span>
                   </>
                 ) : (
                   <>
                     <Search className="w-3.5 h-3.5 text-[#E2EBD8]" />
-                    <span>Scan Site</span>
+                    <span>Inspect Site</span>
                   </>
                 )}
               </button>
             </div>
           </div>
 
-          {/* Quick Sample Websites for 1-Tap Testing */}
           <div className="flex items-center gap-1.5 flex-wrap text-[11px] pt-1">
             <span className="text-[#647656] flex items-center gap-1 font-medium">
               <Zap className="w-3 h-3 text-[#445533]" /> Quick test:
@@ -231,15 +224,14 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
           </div>
         </form>
 
-        {/* Loading Progress State */}
         {isScanning && (
           <div className="p-3.5 rounded-xl bg-[#F4F7F2] border border-[#D8E2D2] space-y-2 animate-fadeIn">
             <div className="flex items-center justify-between text-xs font-semibold text-[#324523]">
               <span className="flex items-center gap-2">
                 <span className="w-2 h-2 rounded-full bg-[#445533] animate-ping" />
-                <span>Live Website Inspection in Progress</span>
+                <span>Real Browser Inspection in Progress</span>
               </span>
-              <span className="text-[11px] text-[#5C704E]">Real HTTP Calls</span>
+              <span className="text-[11px] text-[#5C704E]">Playwright Chromium</span>
             </div>
             <p className="text-xs text-[#556947] font-mono">{scanStep}</p>
             <div className="w-full h-1.5 bg-[#E1EAD8] rounded-full overflow-hidden">
@@ -248,7 +240,6 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
           </div>
         )}
 
-        {/* Error State */}
         {error && (
           <div className="p-3 rounded-xl bg-[#FDEEEE] border border-[#F3C4C4] text-[#A22222] text-xs flex items-start gap-2 animate-fadeIn">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -273,16 +264,16 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-[#EEF3EA] text-[#344525] font-semibold">
                   HTTP {activeReport.summary.statusCode}
                 </span>
-                <span className="text-[10px] text-[#6B7D5D]">
-                  {activeReport.summary.responseTimeMs}ms
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-[#F4F7F1] border border-[#D5DFCE] text-[#344525]">
+                  {activeReport.summary.inspectionEngine === 'playwright-chromium' ? 'Playwright Chromium' : 'HTTP Audit'}
                 </span>
+                <span className="text-[10px] text-[#6B7D5D]">{activeReport.summary.responseTimeMs}ms</span>
               </div>
               <h3 className="text-sm font-bold text-[#1C2618] font-mono break-all">
                 {activeReport.scannedUrl}
               </h3>
             </div>
 
-            {/* Prompt Generator Action */}
             <button
               onClick={handleGeneratePromptFromScan}
               className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#445533] hover:bg-[#344226] text-white text-xs font-bold shadow-xs shrink-0"
@@ -292,8 +283,8 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
             </button>
           </div>
 
-          {/* Quick Metrics Grid */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          {/* Metrics Grid */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2">
             <div className="p-2.5 rounded-xl bg-[#F7FAF4] border border-[#DEE6D8]">
               <span className="text-[10px] text-[#556947] block font-medium">Page Title</span>
               <span className="text-xs font-semibold text-[#1F2918] truncate block" title={activeReport.summary.pageTitle || 'None'}>
@@ -309,20 +300,67 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
             </div>
 
             <div className="p-2.5 rounded-xl bg-[#F7FAF4] border border-[#DEE6D8]">
-              <span className="text-[10px] text-[#556947] block font-medium">Broken Links</span>
-              <span className={`text-xs font-semibold block ${activeReport.summary.brokenLinksCount > 0 ? 'text-[#9A2222]' : 'text-[#2D5A1E]'}`}>
-                {activeReport.summary.brokenLinksCount} of {activeReport.summary.linksChecked} checked
+              <span className="text-[10px] text-[#556947] block font-medium">Console Errors</span>
+              <span className={`text-xs font-semibold block ${(activeReport.summary.consoleErrorsCount || 0) > 0 ? 'text-[#9A2222]' : 'text-[#2D5A1E]'}`}>
+                {activeReport.summary.consoleErrorsCount ?? 0}
               </span>
             </div>
 
             <div className="p-2.5 rounded-xl bg-[#F7FAF4] border border-[#DEE6D8]">
-              <span className="text-[10px] text-[#556947] block font-medium">Images & Alt</span>
-              <span className={`text-xs font-semibold block ${activeReport.summary.missingAltCount > 0 || activeReport.summary.brokenImagesCount > 0 ? 'text-[#9A5B18]' : 'text-[#2D5A1E]'}`}>
-                {activeReport.summary.brokenImagesCount > 0 ? `${activeReport.summary.brokenImagesCount} broken · ` : ''}
-                {activeReport.summary.missingAltCount} missing alt
+              <span className="text-[10px] text-[#556947] block font-medium">Failed Requests</span>
+              <span className={`text-xs font-semibold block ${(activeReport.summary.failedRequestsCount || 0) > 0 ? 'text-[#9A2222]' : 'text-[#2D5A1E]'}`}>
+                {activeReport.summary.failedRequestsCount ?? 0}
+              </span>
+            </div>
+
+            <div className="p-2.5 rounded-xl bg-[#F7FAF4] border border-[#DEE6D8]">
+              <span className="text-[10px] text-[#556947] block font-medium">Broken Assets</span>
+              <span className={`text-xs font-semibold block ${activeReport.summary.brokenLinksCount > 0 || activeReport.summary.brokenImagesCount > 0 ? 'text-[#9A2222]' : 'text-[#2D5A1E]'}`}>
+                {activeReport.summary.brokenLinksCount} links · {activeReport.summary.brokenImagesCount} imgs
+              </span>
+            </div>
+
+            <div className="p-2.5 rounded-xl bg-[#F7FAF4] border border-[#DEE6D8]">
+              <span className="text-[10px] text-[#556947] block font-medium">Responsive Issues</span>
+              <span className={`text-xs font-semibold block ${(activeReport.summary.responsiveIssuesCount || 0) > 0 ? 'text-[#9A5B18]' : 'text-[#2D5A1E]'}`}>
+                {activeReport.summary.responsiveIssuesCount ?? 0} overflow
               </span>
             </div>
           </div>
+
+          {/* Visual Screenshots Captured */}
+          {(activeReport.summary.desktopScreenshotUrl || activeReport.summary.mobileScreenshotUrl) && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              {activeReport.summary.desktopScreenshotUrl && (
+                <div className="p-2.5 rounded-xl bg-[#FAFBF9] border border-[#DEE6D8] space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#2C3822]">
+                    <Monitor className="w-3.5 h-3.5 text-[#445533]" />
+                    <span>Desktop Viewport (1280x800)</span>
+                  </div>
+                  <AuthImage
+                    src={activeReport.summary.desktopScreenshotUrl}
+                    alt="Desktop capture"
+                    authToken={authToken}
+                    className="w-full h-36 object-cover object-top rounded-lg border border-[#D5DFCE]"
+                  />
+                </div>
+              )}
+              {activeReport.summary.mobileScreenshotUrl && (
+                <div className="p-2.5 rounded-xl bg-[#FAFBF9] border border-[#DEE6D8] space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#2C3822]">
+                    <Smartphone className="w-3.5 h-3.5 text-[#445533]" />
+                    <span>Mobile Viewport (390x844)</span>
+                  </div>
+                  <AuthImage
+                    src={activeReport.summary.mobileScreenshotUrl}
+                    alt="Mobile capture"
+                    authToken={authToken}
+                    className="w-full h-36 object-cover object-top rounded-lg border border-[#D5DFCE]"
+                  />
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Audit Findings Header & Filter */}
           <div className="flex items-center justify-between border-b border-[#E5ECE0] pb-2">
@@ -348,7 +386,6 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
             </div>
           </div>
 
-          {/* Findings List */}
           {filteredFindings.length === 0 ? (
             <div className="p-6 text-center rounded-xl bg-[#F7FAF4] border border-[#DEE6D8] space-y-1">
               <CheckCircle2 className="w-6 h-6 text-[#445533] mx-auto" />
@@ -358,7 +395,7 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
                   : 'No findings for selected severity filter.'}
               </p>
               <p className="text-[11px] text-[#607252]">
-                Verified HTTP status, security headers, internal links, images, accessibility, and SEO.
+                Verified browser console, network responses, headers, internal links, images, responsive layout, and SEO.
               </p>
             </div>
           ) : (
@@ -371,7 +408,7 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
                     className="p-3.5 rounded-xl border border-[#D5DFCE] bg-[#FAFBF8] space-y-2 text-xs"
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <div className="space-y-0.5">
+                      <div className="space-y-0.5 min-w-0">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span
                             className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${
@@ -387,6 +424,11 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
                           <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[#EDF3E8] text-[#344525] uppercase">
                             {finding.category}
                           </span>
+                          {finding.confidence && (
+                            <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-white border border-[#D5DFCE] text-[#526444] uppercase">
+                              {finding.confidence}
+                            </span>
+                          )}
                           <span className="font-bold text-[#1E2719]">{finding.title}</span>
                         </div>
                         <p className="text-[11px] font-mono text-[#526444] truncate" title={finding.affectedUrl}>
@@ -403,12 +445,17 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
                       </button>
                     </div>
 
-                    {/* Evidence & Fix */}
                     <div className="bg-white p-2.5 rounded-lg border border-[#E3EBE0] space-y-1 text-[11px]">
                       <div>
                         <strong className="text-[#2C3822]">Observed Evidence: </strong>
-                        <span className="text-[#4E6140] font-mono">{finding.evidence}</span>
+                        <span className="text-[#4E6140] font-mono break-words">{finding.evidence}</span>
                       </div>
+                      {finding.reproductionSteps && finding.reproductionSteps.length > 0 && (
+                        <div>
+                          <strong className="text-[#2C3822]">Reproduction: </strong>
+                          <span className="text-[#4E6140]">{finding.reproductionSteps.join(' → ')}</span>
+                        </div>
+                      )}
                       <div>
                         <strong className="text-[#2C3822]">Likely Cause: </strong>
                         <span className="text-[#4E6140]">{finding.likelyCause}</span>
@@ -426,11 +473,10 @@ export const WebsiteScanner: React.FC<WebsiteScannerProps> = ({
             </div>
           )}
 
-          {/* Requirement 8 & 10 Disclaimers */}
           <div className="p-3 rounded-xl bg-[#FAFBF9] border border-[#DEE6D8] text-[11px] text-[#556947] flex items-start gap-2">
             <Info className="w-4 h-4 text-[#445533] shrink-0 mt-0.5" />
             <div>
-              <strong>Important Audit Notice:</strong> This inspection performs non-destructive, read-only HTTP verification. Passing automated checks does not certify that a website is entirely free from software defects or uninspected vulnerabilities.
+              <strong>Important Audit Notice:</strong> This inspection performs non-destructive, read-only real browser verification. Passing automated checks does not certify that a website is free from uninspected defects or authenticated-route issues.
             </div>
           </div>
         </div>
